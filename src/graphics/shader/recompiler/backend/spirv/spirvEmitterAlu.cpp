@@ -124,17 +124,15 @@ uint32_t EmitFPFma32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
 }
 
 uint32_t EmitFPMad32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
-	// Explicit denormal checks typically drop 3DMiniGolf menu FPS from 28-29 to 21-24
-	// on NVIDIA RTX 5080 Laptop GPU, so leave them disabled for this experiment.
-	// a = EmitFlushF32DenormToSignedZero(state, a);
-	// b = EmitFlushF32DenormToSignedZero(state, b);
-	// c = EmitFlushF32DenormToSignedZero(state, c);
+	if (state.profile.relaxed_float) {
+		// Native PC-style fused multiply-add (1 cycle on modern GPUs).
+		return EmitGlsl<GLSLstd450Fma, IR::Type::F32>(state, a, b, c);
+	}
+	// Keep two roundings without NoContraction override in strict mode.
 	const auto product = EmitFPMul32(state, a, b);
 	state.builder.AddAnnotation(spv::OpDecorate, product, spv::DecorationNoContraction);
-	// const auto sum = EmitFPAdd32(state, EmitFlushF32DenormToSignedZero(state, product), c);
 	const auto sum = EmitFPAdd32(state, product, c);
 	state.builder.AddAnnotation(spv::OpDecorate, sum, spv::DecorationNoContraction);
-	// return EmitFlushF32DenormToSignedZero(state, sum);
 	return sum;
 }
 
@@ -201,6 +199,11 @@ uint32_t EmitCompositeExtractU32x2(EmitterState& state, uint32_t arg0, IR::Value
 }
 
 uint32_t EmitPackFloat2x16Rtz(EmitterState& state, uint32_t arg0, uint32_t arg1) {
+	if (state.profile.relaxed_float) {
+		const auto pair = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), pair, arg0, arg1);
+		return EmitPackHalf2x16(state, pair);
+	}
 	return EmitNative<spv::OpBitFieldInsert, IR::Type::U32>(
 	    state, EmitF32BitsToF16RtzBits(state, EmitBitcastF32ToU32(state, arg0)),
 	    EmitF32BitsToF16RtzBits(state, EmitBitcastF32ToU32(state, arg1)),

@@ -24,6 +24,10 @@ struct Profile {
 	bool relaxed_float = false;
 	// Ray queries: recognized traversal loops trace the dispatch's host TLAS.
 	bool ray_query = false;
+	// Use hardware FP32 flush-to-zero when the device supports it alongside signed-zero/NaN preserve.
+	bool denorm_flush_to_zero_f32 = false;
+	// Run SPIR-V optimization passes, BDA load vectorization, and read-only buffer decorations.
+	bool optimize_spirv = false;
 };
 
 inline constexpr Profile DefaultProfile {};

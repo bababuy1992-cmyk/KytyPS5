@@ -1904,9 +1904,22 @@ struct SystemOverlay::Impl {
 		rendering.pColorAttachments    = &color;
 		command.beginRendering(rendering);
 		{
-			Common::LockGuard queue_lock(graphics.queue_mutex);
-			ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(),
-			                                static_cast<VkCommandBuffer>(command));
+			auto* draw_data = ImGui::GetDrawData();
+			bool needs_queue = false;
+			if (draw_data->Textures != nullptr) {
+				for (auto* tex: *draw_data->Textures) {
+					if (tex->Status != ImTextureStatus_OK) {
+						needs_queue = true;
+						break;
+					}
+				}
+			}
+			if (needs_queue) {
+				Common::LockGuard queue_lock(graphics.queue_mutex);
+				ImGui_ImplVulkan_RenderDrawData(draw_data, static_cast<VkCommandBuffer>(command));
+			} else {
+				ImGui_ImplVulkan_RenderDrawData(draw_data, static_cast<VkCommandBuffer>(command));
+			}
 		}
 		command.endRendering();
 	}

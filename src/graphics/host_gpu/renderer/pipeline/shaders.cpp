@@ -359,7 +359,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 	vk::PipelineDepthStencilStateCreateInfo depth_stencil_info {};
 
-	std::vector<vk::DynamicState> dynamic_states {
+	std::array<vk::DynamicState, 20> dynamic_states {
 	    vk::DynamicState::eViewportWithCount,
 	    vk::DynamicState::eScissorWithCount,
 	    vk::DynamicState::eLineWidth,
@@ -377,16 +377,17 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	    vk::DynamicState::eStencilWriteMask,
 	    vk::DynamicState::eBlendConstants,
 	};
+	uint32_t dynamic_state_count = 16u;
 #if !defined(__APPLE__)
-	dynamic_states.push_back(vk::DynamicState::eDepthBoundsTestEnable);
-	dynamic_states.push_back(vk::DynamicState::eDepthBounds);
+	dynamic_states[dynamic_state_count++] = vk::DynamicState::eDepthBoundsTestEnable;
+	dynamic_states[dynamic_state_count++] = vk::DynamicState::eDepthBounds;
 #endif
 	if (graphics.attachment_feedback_loop_enabled) {
-		dynamic_states.push_back(vk::DynamicState::eAttachmentFeedbackLoopEnableEXT);
+		dynamic_states[dynamic_state_count++] = vk::DynamicState::eAttachmentFeedbackLoopEnableEXT;
 	}
 
 	vk::PipelineDynamicStateCreateInfo dynamic_state {};
-	dynamic_state.dynamicStateCount = static_cast<uint32_t>(dynamic_states.size());
+	dynamic_state.dynamicStateCount = dynamic_state_count;
 	dynamic_state.pDynamicStates    = dynamic_states.data();
 
 	vk::GraphicsPipelineCreateInfo  pipeline_info {};

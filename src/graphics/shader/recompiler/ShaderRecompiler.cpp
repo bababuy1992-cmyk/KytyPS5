@@ -9,6 +9,7 @@
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/frontend/translate/Translate.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/shader/recompiler/ir/passes/CommonSubexpressionElimination.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "graphics/shader/recompiler/ir/passes/MovRelPruning.h"
@@ -630,6 +631,83 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	return result;
 }
 
+
+// Returns true when a Wave64 compute shader has no cross-lane 64-wide dependencies,
+// no ADD_TID buffer accesses, and no barriers inside divergent control flow, so it can
+// execute natively at Wave32 (lane_count=1) on Wave32 host GPUs with 2x fewer instructions.
+bool IsComputeWaveSizeIndependent(const IR::Program& ir) {
+	if (ir.stage != ShaderType::Compute || ir.wave_size != 64u || ir.dispatcher_fallback) {
+		return false;
+	}
+	bool has_barrier = false;
+	bool has_exec_branch = false;
+	for (const auto* block: ir.blocks) {
+		if (block->terminator.kind == CFG::TerminatorKind::ConditionalBranch) {
+			const auto* cond = block->Condition().Resolve().TryInstruction();
+			if (cond != nullptr && cond->GetOpcode() == IR::ValueOpcode::ConditionRef &&
+			    cond->Flags<CFG::BranchCondition>() != CFG::BranchCondition::ScalarInstruction) {
+				has_exec_branch = true;
+			}
+		}
+		for (const auto& inst: *block) {
+			const auto op = inst.GetOpcode();
+			switch (op) {
+				case IR::ValueOpcode::LaneId:
+				case IR::ValueOpcode::Ballot:
+				case IR::ValueOpcode::LiveMask:
+				case IR::ValueOpcode::ReadFirstLane:
+				case IR::ValueOpcode::ReadLane:
+				case IR::ValueOpcode::SubgroupReduceU32:
+				case IR::ValueOpcode::WriteLane:
+				case IR::ValueOpcode::Permlane16U32:
+				case IR::ValueOpcode::PermuteU32:
+				case IR::ValueOpcode::BpermuteU32:
+				case IR::ValueOpcode::SwizzleU32:
+				case IR::ValueOpcode::DppMoveU32:
+				case IR::ValueOpcode::DppUpdateU32:
+				case IR::ValueOpcode::WqmU64:
+				case IR::ValueOpcode::DataAppend:
+				case IR::ValueOpcode::DataConsume:
+				case IR::ValueOpcode::StoreCompletion:
+				case IR::ValueOpcode::GetExecLo:
+				case IR::ValueOpcode::GetExecHi:
+				case IR::ValueOpcode::GetVccLo:
+				case IR::ValueOpcode::GetVccHi:
+				case IR::ValueOpcode::SetExecLo:
+				case IR::ValueOpcode::SetExecHi:
+				case IR::ValueOpcode::SetVccLo:
+				case IR::ValueOpcode::SetVccHi:
+					return false;
+				case IR::ValueOpcode::Barrier:
+					has_barrier = true;
+					break;
+				default:
+					break;
+			}
+			// Raw/indirect buffer loads may read BufferLane() inside the shader.
+			if (IR::BufferAccessOf(op) != IR::BufferAccess::None) {
+				const auto idx = inst.Flags<IR::MemoryFlags>().index;
+				if (idx < ir.memory_info.size()) {
+					const auto& mem = ir.memory_info[idx];
+					if (mem.kind == IR::ResourceKind::IndirectBuffer &&
+					    op != IR::ValueOpcode::ReadConstBuffer) {
+						return false;
+					}
+				}
+			}
+		}
+	}
+	if (has_barrier && has_exec_branch) {
+		return false;
+	}
+	for (const auto& buffer: ir.info.buffers) {
+		if ((buffer.packed_stride & (1u << 20u)) != 0u) {
+			return false;
+		}
+	}
+	return true;
+}
+
 CompileResult CompileProgram(TranslateResult translated, const CompileOptions& options,
                              const IR::ResourceSpecialization& specialization,
                              IR::PushData::Window push_data) {
@@ -675,7 +753,9 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		}
 	}
 	ir.value_storage.clear();
+	IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
 	IR::RemoveIdentities(ir);
+	IR::EliminateCommonSubexpressions(ir);
 	IR::EliminateDeadCode(ir.blocks);
 	if (options.profile->ray_query) {
 		if (const auto traced = IR::TraceTraversalsWithRayQueries(ir); traced != 0) {
@@ -684,6 +764,11 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		}
 	}
 
+	if (options.allow_native_wave32 && IsComputeWaveSizeIndependent(ir)) {
+		ir.wave_size = 32u;
+		LOGF("ShaderRecompiler CS lowered wave64 -> native wave32: hash=0x%016" PRIx64 "\n",
+		     ir.shader_hash);
+	}
 	IR::CollectShaderInfo(ir, options.input_info);
 	std::string ir_dump;
 	if (options.dump_ir) {

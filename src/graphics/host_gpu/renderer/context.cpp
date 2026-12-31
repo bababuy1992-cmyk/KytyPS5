@@ -29,6 +29,97 @@ void CommandBuffer::Begin() {
 	auto result = buffer.begin(&begin_info);
 
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	m_bound_graphics_pipeline = nullptr;
+	m_bound_compute_pipeline  = nullptr;
+	m_bound_index_buffer      = nullptr;
+	m_bound_index_offset      = 0;
+	m_bound_index_type        = vk::IndexType::eUint16;
+	m_pending_write_buffers.clear();
+	m_has_global_write_hazard = false;
+	m_pending_write_stages    = {};
+}
+
+void CommandBuffer::BindPipeline(vk::PipelineBindPoint bind_point, vk::Pipeline pipeline) const {
+	auto& cached = bind_point == vk::PipelineBindPoint::eCompute ? m_bound_compute_pipeline
+	                                                             : m_bound_graphics_pipeline;
+	if (cached == pipeline) {
+		return;
+	}
+	cached = pipeline;
+	Handle().bindPipeline(bind_point, pipeline);
+}
+
+void CommandBuffer::BindIndexBuffer(vk::Buffer buffer, vk::DeviceSize offset,
+                                    vk::IndexType type) const {
+	if (m_bound_index_buffer == buffer && m_bound_index_offset == offset &&
+	    m_bound_index_type == type) {
+		return;
+	}
+	m_bound_index_buffer = buffer;
+	m_bound_index_offset = offset;
+	m_bound_index_type   = type;
+	Handle().bindIndexBuffer(buffer, offset, type);
+}
+
+void CommandBuffer::ClearShaderWriteHazards() const {
+	m_pending_write_buffers.clear();
+	m_has_global_write_hazard = false;
+	m_pending_write_stages    = {};
+}
+
+void CommandBuffer::RecordComputeDispatch(std::span<const vk::DescriptorBufferInfo> read_buffers,
+                                          std::span<const vk::Buffer> written_buffers,
+                                          bool global_hazard,
+                                          vk::PipelineStageFlags consumer_stages,
+                                          bool needs_hazard_barrier_before,
+                                          bool& emitted_barrier) const {
+	emitted_barrier = false;
+	bool conflict = m_has_global_write_hazard || (global_hazard && !m_pending_write_buffers.empty()) ||
+	                needs_hazard_barrier_before;
+	if (!conflict && !m_pending_write_buffers.empty()) {
+		for (const auto& info: read_buffers) {
+			if (info.buffer == nullptr) continue;
+			if (std::find(m_pending_write_buffers.begin(), m_pending_write_buffers.end(),
+			              info.buffer) != m_pending_write_buffers.end()) {
+				conflict = true;
+				break;
+			}
+		}
+	}
+	if (!conflict && !m_pending_write_buffers.empty()) {
+		for (const auto buf: written_buffers) {
+			if (buf == nullptr) continue;
+			if (std::find(m_pending_write_buffers.begin(), m_pending_write_buffers.end(), buf) !=
+			    m_pending_write_buffers.end()) {
+				conflict = true;
+				break;
+			}
+		}
+	}
+	if (conflict && (m_pending_write_stages || m_has_global_write_hazard || needs_hazard_barrier_before)) {
+		const auto src = m_pending_write_stages ? m_pending_write_stages
+		                                        : vk::PipelineStageFlagBits::eAllCommands;
+		const vk::MemoryBarrier barrier {
+		    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
+		    .dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite};
+		Handle().pipelineBarrier(src, consumer_stages, vk::DependencyFlags {}, 1, &barrier, 0,
+		                         nullptr, 0, nullptr);
+		ClearShaderWriteHazards();
+		emitted_barrier = true;
+	}
+	if (global_hazard) {
+		m_has_global_write_hazard = true;
+		m_pending_write_stages |= consumer_stages;
+	} else if (!written_buffers.empty()) {
+		for (const auto buf: written_buffers) {
+			if (buf != nullptr &&
+			    std::find(m_pending_write_buffers.begin(), m_pending_write_buffers.end(), buf) ==
+			        m_pending_write_buffers.end()) {
+				m_pending_write_buffers.push_back(buf);
+			}
+		}
+		m_pending_write_stages |= consumer_stages;
+	}
 }
 
 void CommandBuffer::End() const {
@@ -73,7 +164,7 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	stencil.clearValue.depthStencil.stencil = depth_stencil.clear_value[1];
 
 	vk::RenderingInfo rendering {};
-	rendering.renderArea.extent    = {state.width, state.height};
+	rendering.renderArea.extent    = vk::Extent2D {state.width, state.height};
 	rendering.layerCount           = state.num_layers;
 	rendering.colorAttachmentCount = state.num_color_attachments;
 	rendering.pColorAttachments    = colors.data();

@@ -34,6 +34,7 @@
 #include <ranges>
 #include <span>
 #include <spirv-tools/libspirv.hpp>
+#include <spirv-tools/optimizer.hpp>
 #include <utility>
 #include <vector>
 #include <xxhash.h>
@@ -131,6 +132,32 @@ void DumpShader(std::span<const uint32_t> words, const std::string& name) {
 	file.Write(words.data(), words.size_bytes());
 }
 
+
+void OptimizeShaderSpirv(std::vector<uint32_t>& spirv) {
+	if (spirv.size() <= 5u) return;
+	spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_3);
+	optimizer.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t&, const char*) {});
+	optimizer.RegisterPass(spvtools::CreateEliminateDeadFunctionsPass());
+	optimizer.RegisterPass(spvtools::CreateInlineExhaustivePass());
+	optimizer.RegisterPass(spvtools::CreateDeadBranchElimPass());
+	optimizer.RegisterPass(spvtools::CreateLocalSingleBlockLoadStoreElimPass());
+	optimizer.RegisterPass(spvtools::CreateLocalSingleStoreElimPass());
+	optimizer.RegisterPass(spvtools::CreateCCPPass());
+	optimizer.RegisterPass(spvtools::CreateSimplificationPass());
+	optimizer.RegisterPass(spvtools::CreateRedundancyEliminationPass());
+	optimizer.RegisterPass(spvtools::CreateDeadBranchElimPass());
+	optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass());
+	optimizer.RegisterPass(spvtools::CreateCFGCleanupPass());
+	optimizer.RegisterPass(spvtools::CreateBlockMergePass());
+	optimizer.RegisterPass(spvtools::CreateCompactIdsPass());
+	spvtools::OptimizerOptions opt_options;
+	opt_options.set_run_validator(false);
+	std::vector<uint32_t> optimized;
+	if (optimizer.Run(spirv.data(), spirv.size(), &optimized, opt_options) && !optimized.empty()) {
+		spirv = std::move(optimized);
+	}
+}
+
 void ValidateShaderSpirv(const char* stage, uint64_t shader_hash,
                          const std::vector<uint32_t>& spirv, bool maintenance8_enabled) {
 	if (!Config::ShaderValidationEnabled()) {
@@ -174,7 +201,9 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .r8_srgb_views          = graphics.r8_srgb_views,
 	        .r8g8_srgb_views        = graphics.r8g8_srgb_views,
 	        .relaxed_float          = Config::RelaxedShaderFloatEnabled(),
-	        .ray_query              = graphics.ray_query_enabled};
+	        .ray_query              = graphics.ray_query_enabled,
+	        .denorm_flush_to_zero_f32 = false,
+	        .optimize_spirv         = true};
 }
 
 std::filesystem::path ShaderStorePath() {
@@ -194,7 +223,23 @@ bool GraphicsPipelineKey::operator==(const GraphicsPipelineKey& other) const {
 }
 
 std::size_t PipelineCache::GraphicsPipelineKeyHash::operator()(const GraphicsPipelineKey& key) const {
-	return XXH3_64bits(&key, sizeof(key));
+	uint64_t h = XXH3_64bits(key.stage_ids.data(), sizeof(key.stage_ids));
+	h = XXH3_64bits_withSeed(&key.rendering, sizeof(key.rendering), h);
+	h = XXH3_64bits_withSeed(&key.static_params, sizeof(key.static_params), h);
+	const uint64_t counts = uint64_t {key.vertex_input.binding_count} |
+	                        (uint64_t {key.vertex_input.attribute_count} << 8u);
+	h ^= counts * 0x9e3779b97f4a7c15ull;
+	if (key.vertex_input.binding_count != 0) {
+		h = XXH3_64bits_withSeed(
+		    key.vertex_input.bindings.data(),
+		    key.vertex_input.binding_count * sizeof(key.vertex_input.bindings[0]), h);
+	}
+	if (key.vertex_input.attribute_count != 0) {
+		h = XXH3_64bits_withSeed(
+		    key.vertex_input.attributes.data(),
+		    key.vertex_input.attribute_count * sizeof(key.vertex_input.attributes[0]), h);
+	}
+	return static_cast<std::size_t>(h);
 }
 
 std::span<const uint32_t> PipelineCache::Program::FunctionCode() const {
@@ -252,6 +297,9 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
 
 	const auto* stage = ShaderRecompiler::StageName(key.stage);
+	if (profile.optimize_spirv && !options.emit_debug_info) {
+		OptimizeShaderSpirv(result.spirv);
+	}
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
 	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
 	auto& module = program.modules.emplace_back(ShaderModule {
@@ -314,6 +362,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		static_assert(std::is_same_v<InputInfo, ShaderComputeInputInfo>);
 		options.stage              = ShaderType::Compute;
 		options.input_info.compute = &input_info;
+		options.allow_native_wave32 = (input_info.wave_size == 64u && input_info.host_subgroup_size == 32u);
 		runtime.workgroup_counts   = input_info.workgroup_counts;
 		runtime.indirect_args_address = input_info.indirect_args_address;
 	}
@@ -1042,4 +1091,11 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 
 	return pipeline;
 }
+
+template const ShaderModule* PipelineCache::GetProgram<ShaderVertexInputInfo>(
+    const ShaderParams&, ShaderVertexInputInfo&, ShaderRecompiler::IR::PushData::Window&);
+template const ShaderModule* PipelineCache::GetProgram<ShaderPixelInputInfo>(
+    const ShaderParams&, ShaderPixelInputInfo&, ShaderRecompiler::IR::PushData::Window&);
+template const ShaderModule* PipelineCache::GetProgram<ShaderComputeInputInfo>(
+    const ShaderParams&, ShaderComputeInputInfo&, ShaderRecompiler::IR::PushData::Window&);
 } // namespace Libs::Graphics

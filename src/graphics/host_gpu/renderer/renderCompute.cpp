@@ -276,7 +276,7 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 			size *= count;
 		}
 	}
-	bindings.shared_memory = {storage.Handle(), 0, size};
+	bindings.shared_memory = vk::DescriptorBufferInfo {storage.Handle(), 0, size};
 }
 
 static bool HasStorageWrites(const ShaderComputeInputInfo& input_info,
@@ -399,11 +399,31 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	const auto vk_buffer = buffer.Handle();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	if (HasStorageWrites(input_info, bindings)) {
-		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
-		// while allowing the queue to execute asynchronously.
-		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	const bool cs_global_hazard  = program.info.uses_dma || program.has_address_writes ||
+	                               program.info.uses_gds || bindings.shared_memory.buffer != nullptr;
+	const bool cs_writes_images  = std::ranges::any_of(program.info.images, [](const auto& image) {
+		return image.written &&
+		       image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage;
+	});
+	std::array<vk::Buffer, 64> written_bufs {};
+	uint32_t written_buf_count = 0;
+	bool     written_overflow  = false;
+	for (const auto& res: program.info.buffers) {
+		if (!res.written || res.descriptor_index >= bindings.buffers.size()) continue;
+		const auto h = bindings.buffers[res.descriptor_index].buffer;
+		if (h == nullptr) continue;
+		if (written_buf_count < written_bufs.size()) {
+			written_bufs[written_buf_count++] = h;
+		} else {
+			written_overflow = true;
+		}
 	}
+	bool emitted_cs_barrier = false;
+	buffer.RecordComputeDispatch(bindings.buffers,
+	                             std::span<const vk::Buffer> {written_bufs.data(), written_buf_count},
+	                             cs_global_hazard || cs_writes_images || written_overflow,
+	                             vk::PipelineStageFlagBits::eComputeShader, false, emitted_cs_barrier);
+	(void)emitted_cs_barrier;
 	if (Config::GraphicsDebugDumpEnabled()) {
 		const auto sampled_images = std::count_if(
 		    program.info.images.begin(), program.info.images.end(), [](const auto& image) {
@@ -466,7 +486,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		}
 	}
 
-	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 	const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
 	                                   std::max(input_info.threads_num[1], 1u) *
@@ -490,8 +510,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 
-	// The removed host fence also ordered read-only dispatches before later writers.
-	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	// Read-only dispatches and disjoint writable buffers now execute concurrently without
+	// blanket ALL_COMMANDS pipeline drains; dependent consumers insert targeted barriers.
 	ResetBindings();
 }
 
@@ -541,13 +561,17 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	const auto vk_buffer = buffer.Handle();
-	if (HasStorageWrites(input_info, bindings)) {
-		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
-	}
-	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	bool emitted_ci_barrier = false;
+	buffer.RecordComputeDispatch(bindings.buffers, {}, HasStorageWrites(input_info, bindings),
+	                             vk::PipelineStageFlagBits::eComputeShader |
+	                                 vk::PipelineStageFlagBits::eDrawIndirect,
+	                             true, emitted_ci_barrier);
+	(void)emitted_ci_barrier;
+	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	buffer.ClearShaderWriteHazards();
 	ResetBindings();
 }
 

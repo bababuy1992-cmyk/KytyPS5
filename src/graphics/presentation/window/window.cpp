@@ -781,6 +781,9 @@ void WindowContext::Run() {
 			continue;
 		}
 		ProcessEvent(timer.GetTimeS());
+		while (!loop.need_exit && SDL_PollEvent(&loop.event)) {
+			ProcessEvent(timer.GetTimeS());
+		}
 	}
 }
 

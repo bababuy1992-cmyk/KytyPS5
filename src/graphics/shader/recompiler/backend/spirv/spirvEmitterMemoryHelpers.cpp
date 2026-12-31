@@ -2,25 +2,38 @@
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 
-uint32_t EmitPushDataLoad(EmitterState& state, uint32_t index) {
-	const auto pointer = state.builder.AllocateId();
-	const auto value   = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpAccessChain, TypePushConstantElementPointer(state),
-	                          pointer, state.push_constant_variable, ConstantU32(state, 0), index);
-	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
+static uint32_t CachedBlockLoad(EmitterState& state, uint64_t key, auto&& emit) {
+	if (auto it = state.block_data_loads.find(key); it != state.block_data_loads.end()) {
+		return it->second;
+	}
+	const auto value = emit();
+	state.block_data_loads.emplace(key, value);
 	return value;
+}
+
+uint32_t EmitPushDataLoad(EmitterState& state, uint32_t index) {
+	return CachedBlockLoad(state, (uint64_t {1} << 32u) | index, [&] {
+		const auto pointer = state.builder.AllocateId();
+		const auto value   = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain, TypePushConstantElementPointer(state),
+		                          pointer, state.push_constant_variable, ConstantU32(state, 0), index);
+		state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
+		return value;
+	});
 }
 
 static uint32_t EmitShaderDataDwordLoadAt(EmitterState& state, uint32_t dword_index) {
 	if (state.program.bindings.UsesPushData()) return EmitPushDataLoad(state, dword_index);
 	if (state.shader_data_storage_variable != 0) {
-		const auto pointer = state.builder.AllocateId();
-		const auto value   = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state),
-		                          pointer, state.shader_data_storage_variable,
-		                          ConstantU32(state, 0), dword_index);
-		state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
-		return value;
+		return CachedBlockLoad(state, (uint64_t {2} << 32u) | dword_index, [&] {
+			const auto pointer = state.builder.AllocateId();
+			const auto value   = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state),
+			                          pointer, state.shader_data_storage_variable,
+			                          ConstantU32(state, 0), dword_index);
+			state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
+			return value;
+		});
 	}
 	return ConstantU32(state, 0);
 }
@@ -39,12 +52,14 @@ uint32_t EmitBinaryU32(EmitterState& state, spv::Op opcode, uint32_t lhs, uint32
 }
 
 static uint32_t LoadFlattenedSrt(EmitterState& state, uint32_t index) {
-	const auto pointer = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer,
-	                          state.flattened_srt_variable, ConstantU32(state, 0), index);
-	const auto value = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
-	return value;
+	return CachedBlockLoad(state, (uint64_t {3} << 32u) | index, [&] {
+		const auto pointer = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer,
+		                          state.flattened_srt_variable, ConstantU32(state, 0), index);
+		const auto value = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
+		return value;
+	});
 }
 
 uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_offset) {

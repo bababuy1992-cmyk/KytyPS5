@@ -180,6 +180,39 @@ void RecordBdaFault(EmitterState& state, uint32_t page) {
 	                          ConstantU32(state, spv::MemorySemanticsMaskNone), bit);
 }
 
+[[maybe_unused]] uint32_t LoadBdaDwordAtHost(ValueEmitContext& ctx, uint32_t bda, bool coherent) {
+	auto& state = ctx.state;
+	const auto present =
+	    Binary(state, spv::OpINotEqual, TypeBool(state), bda, ConstantU64(state, 0));
+	const auto missing = ConstantU32(state, state.program.info.bvh ? ~0u : 0u);
+	return EmitValueOrDefaultIfCondition(state, present, TypeU32(state), missing, [&]() {
+		auto pointer = state.builder.AllocateId();
+		if (coherent) {
+			const auto block = state.builder.DecoratedType(
+			    spv::OpTypeStruct, {{spv::OpMemberDecorate, {0, spv::DecorationOffset, 0}},
+			                        {spv::OpMemberDecorate, {0, spv::DecorationCoherent}},
+			                        {spv::OpDecorate, {spv::DecorationBlock}}}, TypeU32(state));
+			state.builder.AddFunction(
+			    spv::OpConvertUToPtr, TypePointer(state, spv::StorageClassPhysicalStorageBuffer, block),
+			    pointer, bda);
+			const auto base = pointer;
+			pointer = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpAccessChain, TypePhysicalU32Pointer(state), pointer,
+			                          base, ConstantU32(state, 0));
+		} else {
+			state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer,
+			                          bda);
+		}
+		const auto         value     = state.builder.AllocateId();
+		constexpr uint32_t alignment = sizeof(uint32_t);
+		state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer,
+		                          spv::MemoryAccessAlignedMask |
+		                              (coherent ? spv::MemoryAccessVolatileMask : spv::MemoryAccessMaskNone),
+		                          alignment);
+		return value;
+	});
+}
+
 uint32_t LoadBdaDword(ValueEmitContext& ctx, uint32_t address, bool coherent = false) {
 	auto&      state   = ctx.state;
 	const auto bda     = GetBdaPointer(state, address);
@@ -1125,6 +1158,56 @@ uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
                        const MemoryResourceAccess& resource, uint32_t components) {
 	auto&      state  = ctx.state;
 	const auto scalar = [&] {
+		const auto packed  = StorageBufferPackedStride(state, mem);
+		const bool swizzle = (packed & 0x3fffu) != 0u && (packed & (1u << 14u)) != 0u;
+		if (components > 1u && !swizzle && (state.profile.robust_buffer_access || state.profile.optimize_spirv)) {
+			const auto first_index = DwordIndex(ctx, inst, mem, resource.byte_offset);
+			if (state.profile.robust_buffer_access) {
+				std::array<uint32_t, 4> values {};
+				for (uint32_t c = 0; c < components; c++) {
+					const auto idx = c == 0u ? first_index
+					                         : EmitAddU32(state, first_index, ConstantU32(state, c));
+					values[c] = LoadWordInBounds(ctx, resource, idx);
+				}
+				return ConstructU32Composite(state, components, values);
+			}
+			const auto last_index = EmitAddU32(state, first_index, ConstantU32(state, components - 1u));
+			const auto in_bounds  = AndCondition(
+			    state, Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), last_index, first_index),
+			    EmitMemoryElementInBounds(state, resource, last_index));
+			const auto result_type = TypeU32Composite(state, components);
+			const auto fast_label  = state.builder.AllocateId();
+			const auto slow_label  = state.builder.AllocateId();
+			const auto merge_label = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpSelectionMerge, merge_label, spv::SelectionControlMaskNone);
+			state.builder.AddFunction(spv::OpBranchConditional, in_bounds, fast_label, slow_label);
+			EmitLabel(state, fast_label);
+			std::array<uint32_t, 4> fast_vals {};
+			for (uint32_t c = 0; c < components; c++) {
+				const auto idx = c == 0u ? first_index
+				                         : EmitAddU32(state, first_index, ConstantU32(state, c));
+				fast_vals[c] = LoadWordInBounds(ctx, resource, idx);
+			}
+			const auto fast_res  = ConstructU32Composite(state, components, fast_vals);
+			const auto fast_exit = state.current_label;
+			state.builder.AddFunction(spv::OpBranch, merge_label);
+			EmitLabel(state, slow_label);
+			std::array<uint32_t, 4> slow_vals {};
+			for (uint32_t c = 0; c < components; c++) {
+				const auto idx = c == 0u ? first_index
+				                         : EmitAddU32(state, first_index, ConstantU32(state, c));
+				slow_vals[c] = EmitValueOrZeroIfCondition(
+				    state, EmitMemoryElementInBounds(state, resource, idx),
+				    [&]() { return LoadWordInBounds(ctx, resource, idx); });
+			}
+			const auto slow_res  = ConstructU32Composite(state, components, slow_vals);
+			const auto slow_exit = state.current_label;
+			state.builder.AddFunction(spv::OpBranch, merge_label);
+			EmitLabel(state, merge_label);
+			const auto merged = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpPhi, result_type, merged, fast_res, fast_exit, slow_res, slow_exit);
+			return merged;
+		}
 		std::array<uint32_t, 4> values {};
 		for (uint32_t component = 0; component < components; component++) {
 			values[component] =
@@ -1219,6 +1302,57 @@ void StoreBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t component
 			    selected.formatted ? BufferFormat(ctx, selected) : Prospero::BufferFormat::kInvalid);
 			if (info.type != Format::ComponentType::Unknown) {
 				StoreFormattedPrepared(ctx, inst, selected, resource, info, composite, components);
+				return;
+			}
+			const auto packed  = StorageBufferPackedStride(state, selected);
+			const bool swizzle = (packed & 0x3fffu) != 0u && (packed & (1u << 14u)) != 0u;
+			const auto& buffer_info = state.program.info.buffers[selected.resource];
+			const auto& sources = state.program.descriptor_sources;
+			const bool indexed_indirect =
+			    buffer_info.source < sources.size() &&
+			    sources[buffer_info.source].indirect_descriptor &&
+			    sources[buffer_info.source].indirect_descriptor->indexed;
+			if (components > 1u && !swizzle && !indexed_indirect && resource.object_pointer != 0u && (state.profile.robust_buffer_access || state.profile.optimize_spirv)) {
+				const auto first_index = DwordIndex(ctx, inst, selected, resource.byte_offset);
+				const auto extract_comp = [&](uint32_t c) {
+					const auto d = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), d, composite, c);
+					return d;
+				};
+				if (state.profile.robust_buffer_access) {
+					for (uint32_t c = 0; c < components; c++) {
+						const auto idx = c == 0u ? first_index
+						                         : EmitAddU32(state, first_index, ConstantU32(state, c));
+						StoreWordInBounds(ctx, resource, idx, extract_comp(c));
+					}
+				} else {
+					const auto last_index = EmitAddU32(state, first_index, ConstantU32(state, components - 1u));
+					const auto all_in = AndCondition(
+					    state, Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), last_index, first_index),
+					    EmitMemoryElementInBounds(state, resource, last_index));
+					const auto fast_label  = state.builder.AllocateId();
+					const auto slow_label  = state.builder.AllocateId();
+					const auto merge_label = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpSelectionMerge, merge_label, spv::SelectionControlMaskNone);
+					state.builder.AddFunction(spv::OpBranchConditional, all_in, fast_label, slow_label);
+					EmitLabel(state, fast_label);
+					for (uint32_t c = 0; c < components; c++) {
+						const auto idx = c == 0u ? first_index
+						                         : EmitAddU32(state, first_index, ConstantU32(state, c));
+						StoreWordInBounds(ctx, resource, idx, extract_comp(c));
+					}
+					state.builder.AddFunction(spv::OpBranch, merge_label);
+					EmitLabel(state, slow_label);
+					for (uint32_t c = 0; c < components; c++) {
+						const auto idx = c == 0u ? first_index
+						                         : EmitAddU32(state, first_index, ConstantU32(state, c));
+						EmitIfCondition(state, EmitMemoryElementInBounds(state, resource, idx), [&]() {
+							StoreWordInBounds(ctx, resource, idx, extract_comp(c));
+						});
+					}
+					state.builder.AddFunction(spv::OpBranch, merge_label);
+					EmitLabel(state, merge_label);
+				}
 				return;
 			}
 			for (uint32_t component = 0; component < components; component++) {
@@ -1824,6 +1958,114 @@ uint32_t EmitBpermuteU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	                           EmitSubgroupLocalInvocationId(state), ConstantU32(state, ~31u));
 	const auto target = Binary(state, spv::OpBitwiseOr, TypeU32(state), base, index);
 	return EmitDsMaskedLaneRead(state, source, target, ctx.Arg(inst, 2));
+}
+
+
+void EmitScalarBdaBurst(ValueEmitContext& ctx, std::span<const IR::Inst* const> insts) {
+	auto& state = ctx.state;
+	if (insts.empty()) return;
+	if (insts.size() == 1u) {
+		EmitLoadMemory(ctx, *insts[0]);
+		return;
+	}
+	const auto& first_mem  = ctx.Memory(*insts[0]);
+	const auto  base_addr  = GuestAddress(ctx, *insts[0], first_mem);
+	const auto  count      = static_cast<uint32_t>(insts.size());
+	const auto  span_bytes = static_cast<uint64_t>(count - 1u) * 4u;
+	const auto  page_off =
+	    Binary(state, spv::OpBitwiseAnd, TypeU64(state), base_addr,
+	           ConstantU64(state, BufferCache::CACHING_PAGESIZE - 1u));
+	const auto same_page =
+	    Binary(state, spv::OpULessThanEqual, TypeBool(state), page_off,
+	           ConstantU64(state, BufferCache::CACHING_PAGESIZE - 1u - span_bytes));
+	const auto bda0 = GetBdaPointer(state, base_addr);
+	const auto present0 =
+	    Binary(state, spv::OpINotEqual, TypeBool(state), bda0, ConstantU64(state, 0));
+	const auto fast_ok     = AndCondition(state, same_page, present0);
+	const auto fast_label  = state.builder.AllocateId();
+	const auto slow_label  = state.builder.AllocateId();
+	const auto merge_label = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpSelectionMerge, merge_label, spv::SelectionControlMaskNone);
+	state.builder.AddFunction(spv::OpBranchConditional, fast_ok, fast_label, slow_label);
+
+	// Fast path (99.9%+): single BDA lookup + 128-bit vec4 / 64-bit vec2 vector loads.
+	EmitLabel(state, fast_label);
+	std::vector<uint32_t> fast_vals(count);
+	for (uint32_t i = 0; i < count;) {
+		const uint32_t rem   = count - i;
+		const uint32_t width = rem >= 4u ? 4u : (rem >= 2u ? 2u : 1u);
+		const auto addr_i = i == 0u ? bda0
+		                            : Binary(state, spv::OpIAdd, TypeU64(state), bda0,
+		                                     ConstantU64(state, uint64_t {i} * 4u));
+		if (width == 1u) {
+			const auto ptr = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), addr_i);
+			const auto val = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpLoad, TypeU32(state), val, ptr,
+			                          spv::MemoryAccessAlignedMask, uint32_t {4});
+			fast_vals[i] = val;
+		} else {
+			const auto vec_type = TypeU32Vector(state, width);
+			const auto ptr_type =
+			    TypePointer(state, spv::StorageClassPhysicalStorageBuffer, vec_type);
+			const auto ptr = Unary(state, spv::OpConvertUToPtr, ptr_type, addr_i);
+			const auto vec = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpLoad, vec_type, vec, ptr,
+			                          spv::MemoryAccessAlignedMask, uint32_t {4});
+			for (uint32_t c = 0; c < width; ++c) {
+				const auto val = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), val, vec, c);
+				fast_vals[i + c] = val;
+			}
+		}
+		i += width;
+	}
+	const auto fast_exit = state.current_label;
+	state.builder.AddFunction(spv::OpBranch, merge_label);
+
+	// Slow path: crosses a 16 KiB page boundary or first page is unmapped; at most ONE extra lookup.
+	EmitLabel(state, slow_label);
+	const auto end_page_addr = Binary(
+	    state, spv::OpBitwiseAnd, TypeU64(state),
+	    Binary(state, spv::OpIAdd, TypeU64(state), base_addr, ConstantU64(state, span_bytes)),
+	    ConstantU64(state, ~(BufferCache::CACHING_PAGESIZE - 1u)));
+	const auto bda1 = EmitValueOrDefaultIfCondition(
+	    state, Unary(state, spv::OpLogicalNot, TypeBool(state), same_page), TypeU64(state),
+	    ConstantU64(state, 0), [&]() { return GetBdaPointer(state, end_page_addr); });
+	const auto first_page_bytes = Binary(
+	    state, spv::OpISub, TypeU64(state),
+	    ConstantU64(state, BufferCache::CACHING_PAGESIZE), page_off);
+	const auto present1 =
+	    Binary(state, spv::OpINotEqual, TypeBool(state), bda1, ConstantU64(state, 0));
+	const auto missing = ConstantU32(state, state.program.info.bvh ? ~0u : 0u);
+	std::vector<uint32_t> slow_vals(count);
+	for (uint32_t i = 0; i < count; ++i) {
+		const auto off      = ConstantU64(state, uint64_t {i} * 4u);
+		const auto in_first = Binary(state, spv::OpULessThan, TypeBool(state), off, first_page_bytes);
+		const auto is_ok    = Select(state, TypeBool(state), in_first, present0, present1);
+		const auto h_addr   = Select(
+		    state, TypeU64(state), in_first,
+		    Binary(state, spv::OpIAdd, TypeU64(state), bda0, off),
+		    Binary(state, spv::OpIAdd, TypeU64(state), bda1,
+		           Binary(state, spv::OpISub, TypeU64(state), off, first_page_bytes)));
+		slow_vals[i] = EmitValueOrDefaultIfCondition(state, is_ok, TypeU32(state), missing, [&]() {
+			const auto ptr =
+			    Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), h_addr);
+			const auto val = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpLoad, TypeU32(state), val, ptr,
+			                          spv::MemoryAccessAlignedMask, uint32_t {4});
+			return val;
+		});
+	}
+	const auto slow_exit = state.current_label;
+	state.builder.AddFunction(spv::OpBranch, merge_label);
+
+	EmitLabel(state, merge_label);
+	for (uint32_t i = 0; i < count; ++i) {
+		const auto merged = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpPhi, TypeU32(state), merged,
+		                          fast_vals[i], fast_exit, slow_vals[i], slow_exit);
+		ctx.Define(*insts[i], merged);
+	}
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter

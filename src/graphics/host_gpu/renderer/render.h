@@ -101,6 +101,14 @@ public:
 	void BeginRendering(const RenderState& state) const;
 	void EndRendering() const;
 
+	void BindPipeline(vk::PipelineBindPoint bind_point, vk::Pipeline pipeline) const;
+	void BindIndexBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::IndexType type) const;
+	void RecordComputeDispatch(std::span<const vk::DescriptorBufferInfo> read_buffers,
+	                           std::span<const vk::Buffer> written_buffers,
+	                           bool global_hazard, vk::PipelineStageFlags consumer_stages,
+	                           bool needs_hazard_barrier_before, bool& emitted_barrier) const;
+	void ClearShaderWriteHazards() const;
+
 	[[nodiscard]] vk::CommandBuffer Handle() const noexcept { return m_buffer; }
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
@@ -122,8 +130,16 @@ private:
 	RenderContext&      m_context;
 	GraphicContext&     m_graphics;
 	vk::CommandBuffer   m_buffer = nullptr;
-	mutable RenderState m_render_state;
-	mutable bool        m_rendering   = false;
+	mutable RenderState            m_render_state;
+	mutable bool                   m_rendering               = false;
+	mutable vk::Pipeline           m_bound_graphics_pipeline = nullptr;
+	mutable vk::Pipeline           m_bound_compute_pipeline  = nullptr;
+	mutable vk::Buffer             m_bound_index_buffer      = nullptr;
+	mutable vk::DeviceSize         m_bound_index_offset      = 0;
+	mutable vk::IndexType          m_bound_index_type        = vk::IndexType::eUint16;
+	mutable std::vector<vk::Buffer> m_pending_write_buffers;
+	mutable bool                   m_has_global_write_hazard = false;
+	mutable vk::PipelineStageFlags m_pending_write_stages {};
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;

@@ -6,6 +6,8 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
 
+#include <array>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <span>
@@ -60,6 +62,20 @@ struct GraphicContext {
 	}
 
 	[[nodiscard]] vk::FormatProperties GetFormatProperties(vk::Format format) const {
+		const auto idx = static_cast<uint32_t>(format);
+		if (idx < m_fast_format_cached.size()) {
+			if (m_fast_format_cached[idx].load(std::memory_order_acquire)) {
+				return m_fast_format_properties[idx];
+			}
+			vk::FormatProperties props {};
+			physical_device.getFormatProperties(format, &props);
+			std::scoped_lock lock(m_format_properties_mutex);
+			if (!m_fast_format_cached[idx].load(std::memory_order_relaxed)) {
+				m_fast_format_properties[idx] = props;
+				m_fast_format_cached[idx].store(true, std::memory_order_release);
+			}
+			return m_fast_format_properties[idx];
+		}
 		std::scoped_lock lock(m_format_properties_mutex);
 		auto [it, inserted] = m_format_properties.try_emplace(format);
 		if (inserted) {
@@ -126,6 +142,8 @@ struct GraphicContext {
 	uint32_t screen_height = 0;
 
 private:
+	mutable std::array<std::atomic<bool>, 256>         m_fast_format_cached {};
+	mutable std::array<vk::FormatProperties, 256>      m_fast_format_properties {};
 	mutable std::mutex                                 m_format_properties_mutex;
 	mutable std::map<vk::Format, vk::FormatProperties> m_format_properties;
 	mutable std::mutex                                 m_image_format_properties_mutex;

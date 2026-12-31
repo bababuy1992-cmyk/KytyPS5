@@ -3,6 +3,7 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 
 #include <bit>
+#include <span>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 uint32_t EmitIdentity(ValueEmitContext& ctx, uint32_t value);
@@ -128,7 +129,7 @@ EMIT_NATIVE(LogicalNot, OpLogicalNot, U1, uint32_t)
 template <spv::Op opcode>
 uint32_t EmitFloatCompare32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	// SPIR-V's DenormFlushToZero mode does not require comparison operands to flush.
-	const bool flush = inst.Flags<IR::FPCompareFlags>().flush_input_denorms;
+	const bool flush = !ctx.state.profile.relaxed_float && inst.Flags<IR::FPCompareFlags>().flush_input_denorms;
 	const auto operand = [&](size_t index) {
 		const auto value = inst.Arg(index);
 		if (flush && value.IsImmediate()) {
@@ -252,6 +253,7 @@ inline constexpr auto EmitGetImageResource   = EmitGetSrtResource;
 inline constexpr auto EmitGetSamplerResource = EmitGetSrtResource;
 inline constexpr auto EmitMakeImageAddress   = EmitGetSrtResource;
 void                  EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst);
+void EmitScalarBdaBurst(ValueEmitContext& ctx, std::span<const IR::Inst* const> insts);
 void                  EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitAtomic32(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitBufferAtomic64(ValueEmitContext& ctx, const IR::Inst& inst);

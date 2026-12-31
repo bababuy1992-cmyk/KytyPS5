@@ -106,10 +106,21 @@ uint32_t EmitSubgroupLocalInvocationId(EmitterState& state) {
 	if (state.subgroup_local_invocation_id_variable == 0) {
 		EXIT("SubgroupLocalInvocationId was not declared before SPIR-V function emission\n");
 	}
-	const auto value = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value,
-	                          state.subgroup_local_invocation_id_variable);
-	return state.lane_half == 0 ? value : EmitAddU32(state, value, ConstantU32(state, 32));
+	if (state.block_subgroup_id[state.lane_half] != 0) {
+		return state.block_subgroup_id[state.lane_half];
+	}
+	uint32_t value = state.block_subgroup_id[0];
+	if (value == 0) {
+		value = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeU32(state), value,
+		                          state.subgroup_local_invocation_id_variable);
+		state.block_subgroup_id[0] = value;
+	}
+	if (state.lane_half != 0) {
+		value = EmitAddU32(state, value, ConstantU32(state, 32));
+		state.block_subgroup_id[1] = value;
+	}
+	return value;
 }
 
 uint32_t InputVariableForKind(const EmitterState& state, IR::StageInputKind kind) {

@@ -167,6 +167,11 @@ struct EmitterState {
 	uint32_t                   depth_variable                        = 0;
 	uint32_t                   object_primitive_id_variable          = 0;
 	uint32_t                   sample_mask_variable                  = 0;
+	bool                       denorm_ftz_f32                        = false;
+	// Per-block caches keep SSA dominance valid across arbitrary CFGs and loops.
+	uint32_t                   cached_label                          = 0;
+	std::unordered_map<uint64_t, uint32_t> block_data_loads;
+	std::array<uint32_t, 2>    block_subgroup_id                     {};
 	std::vector<InputBinding>  inputs;
 	std::vector<OutputBinding> outputs;
 	std::vector<uint32_t>      interface_variables;
@@ -199,6 +204,9 @@ uint32_t TypeU32ElementPointer(EmitterState& state, spv::StorageClass storage_cl
 
 inline void EmitLabel(EmitterState& state, uint32_t label) {
 	state.current_label = label;
+	state.cached_label  = label;
+	state.block_data_loads.clear();
+	state.block_subgroup_id = {};
 	state.builder.AddFunction(spv::OpLabel, label);
 	if (state.debug_source != 0 && state.current_block != nullptr) {
 		// Source lines encode the containing native block's byte offset plus one.
@@ -582,6 +590,9 @@ void EmitIfCondition(EmitterState& state, uint32_t condition, Fn&& fn) {
 		fn();
 		return;
 	}
+	if (state.profile.optimize_spirv && condition == ConstantBool(state, false)) {
+		return;
+	}
 	const auto then_label  = state.builder.AllocateId();
 	const auto merge_label = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpSelectionMerge, merge_label, spv::SelectionControlMaskNone);
@@ -596,6 +607,7 @@ template <typename Fn>
 uint32_t EmitValueOrDefaultIfCondition(EmitterState& state, uint32_t condition, uint32_t type,
                                        uint32_t default_value, Fn&& fn) {
 	if (condition == ConstantBool(state, true)) return fn();
+	if (state.profile.optimize_spirv && condition == ConstantBool(state, false)) return default_value;
 	const auto then_label  = state.builder.AllocateId();
 	const auto header     = state.current_label;
 	const auto merge_label = state.builder.AllocateId();

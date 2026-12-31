@@ -228,16 +228,124 @@ void Invoke(Return (*emit)(Context&, Args...), ValueEmitContext& ctx, const IR::
 	}(std::index_sequence_for<Args...> {});
 }
 
+bool IsAlwaysUniformAcrossHalves(IR::ValueOpcode op) {
+	switch (op) {
+		case IR::ValueOpcode::Ballot:
+		case IR::ValueOpcode::ReadFirstLane:
+		case IR::ValueOpcode::SubgroupReduceU32:
+		case IR::ValueOpcode::ReadConstBuffer:
+		case IR::ValueOpcode::ReadRealtimeClock:
+		case IR::ValueOpcode::GetUserData:
+		case IR::ValueOpcode::GetDispatchThreadExtent:
+		case IR::ValueOpcode::GetShaderBase:
+		case IR::ValueOpcode::ReadConst: return true;
+		default: return false;
+	}
+}
+
+bool IsUniformValueOp(IR::ValueOpcode op) {
+	switch (op) {
+		case IR::ValueOpcode::BitCastU16F16:
+		case IR::ValueOpcode::BitCastF16U16:
+		case IR::ValueOpcode::BitCastU32F32:
+		case IR::ValueOpcode::BitCastF32U32:
+		case IR::ValueOpcode::BitCastU64F64:
+		case IR::ValueOpcode::BitCastF64U64:
+		case IR::ValueOpcode::ConvertU16U32:
+		case IR::ValueOpcode::ConvertU32U16:
+		case IR::ValueOpcode::ConvertU8U32:
+		case IR::ValueOpcode::ConvertU32U8:
+		case IR::ValueOpcode::CompositeConstructU64:
+		case IR::ValueOpcode::CompositeConstructU32x2:
+		case IR::ValueOpcode::CompositeConstructU32x3:
+		case IR::ValueOpcode::CompositeConstructF32x2:
+		case IR::ValueOpcode::CompositeConstructU32x4:
+		case IR::ValueOpcode::CompositeExtractU64:
+		case IR::ValueOpcode::CompositeExtractU32x2:
+		case IR::ValueOpcode::CompositeExtractU32x3:
+		case IR::ValueOpcode::CompositeExtractU32x4:
+		case IR::ValueOpcode::BitFieldInsert:
+		case IR::ValueOpcode::BitFieldUExtract:
+		case IR::ValueOpcode::BitFieldSExtract:
+		case IR::ValueOpcode::SelectU1:
+		case IR::ValueOpcode::SelectU32:
+		case IR::ValueOpcode::SelectF32:
+		case IR::ValueOpcode::SelectF64:
+		case IR::ValueOpcode::IAdd32:
+		case IR::ValueOpcode::IAdd64:
+		case IR::ValueOpcode::ISub32:
+		case IR::ValueOpcode::ISub64:
+		case IR::ValueOpcode::IMul32:
+		case IR::ValueOpcode::UDiv32:
+		case IR::ValueOpcode::SMulHi:
+		case IR::ValueOpcode::UMulHi:
+		case IR::ValueOpcode::IAbs32:
+		case IR::ValueOpcode::ShiftLeftLogical32:
+		case IR::ValueOpcode::ShiftLeftLogical64:
+		case IR::ValueOpcode::ShiftRightLogical32:
+		case IR::ValueOpcode::ShiftRightLogical64:
+		case IR::ValueOpcode::ShiftRightArithmetic32:
+		case IR::ValueOpcode::ShiftRightArithmetic64:
+		case IR::ValueOpcode::BitwiseAnd32:
+		case IR::ValueOpcode::BitwiseAnd64:
+		case IR::ValueOpcode::BitwiseOr32:
+		case IR::ValueOpcode::BitwiseXor32:
+		case IR::ValueOpcode::BitwiseNot32:
+		case IR::ValueOpcode::BitReverse32:
+		case IR::ValueOpcode::BitCount32:
+		case IR::ValueOpcode::FindUMsb32:
+		case IR::ValueOpcode::FindILsb32:
+		case IR::ValueOpcode::SMin32:
+		case IR::ValueOpcode::UMin32:
+		case IR::ValueOpcode::SMax32:
+		case IR::ValueOpcode::UMax32:
+		case IR::ValueOpcode::SLessThan32:
+		case IR::ValueOpcode::ULessThan32:
+		case IR::ValueOpcode::IEqual32:
+		case IR::ValueOpcode::INotEqual32:
+		case IR::ValueOpcode::SLessThanEqual32:
+		case IR::ValueOpcode::ULessThanEqual32:
+		case IR::ValueOpcode::SGreaterThan32:
+		case IR::ValueOpcode::UGreaterThan32:
+		case IR::ValueOpcode::SGreaterThanEqual32:
+		case IR::ValueOpcode::UGreaterThanEqual32:
+		case IR::ValueOpcode::LogicalOr:
+		case IR::ValueOpcode::LogicalAnd:
+		case IR::ValueOpcode::LogicalXor:
+		case IR::ValueOpcode::LogicalNot:
+		case IR::ValueOpcode::GetBufferResourceIndex: return true;
+		default: return false;
+	}
+}
+
 void EmitDirectInstruction(ValueEmitContext& ctx, const IR::Inst& inst) {
 	using Op = IR::ValueOpcode;
 	const auto op = inst.GetOpcode();
-	if (ctx.half != 0 &&
-	    (op == Op::Ballot || op == Op::ReadFirstLane || op == Op::SubgroupReduceU32 ||
-	     op == Op::ReadConstBuffer || op == Op::ReadRealtimeClock ||
-	     (op == Op::LoadAddressU32 && ctx.Memory(inst).kind == IR::ResourceKind::ScalarAddress))) {
-		// Whole-wave results, clocks and SMEM loads (SGPR operands, no EXEC) match in both halves.
-		ctx.Define(inst, ctx.other_half->Result(inst));
-		return;
+	if (ctx.half != 0) {
+		bool share = IsAlwaysUniformAcrossHalves(op) ||
+		             (op == Op::LoadAddressU32 && ctx.Memory(inst).kind == IR::ResourceKind::ScalarAddress);
+		if (!share && op == Op::GetBuiltin && inst.Arg(0).IsImmediate()) {
+			const auto kind = static_cast<IR::StageInputKind>(inst.Arg(0).U32());
+			share = kind == IR::StageInputKind::WorkgroupId ||
+			        kind == IR::StageInputKind::NumWorkgroups;
+		}
+		if (!share && !ctx.state.program.dispatcher_fallback && IsUniformValueOp(op)) {
+			bool all_uniform = true;
+			for (size_t i = 0; i < inst.NumArgs(); ++i) {
+				const auto* arg_inst = inst.Arg(i).Resolve().TryInstruction();
+				if (arg_inst != nullptr &&
+				    (arg_inst->Definition(0) == 0 || arg_inst->Definition(0) != arg_inst->Definition(1))) {
+					all_uniform = false;
+					break;
+				}
+			}
+			share = all_uniform;
+		}
+		if (share) {
+			// Whole-wave results, uniform scalar ALU, clocks and SMEM loads match in both halves.
+			ctx.Define(inst, ctx.other_half->Result(inst));
+			return;
+		}
 	}
 	switch (op) {
 #define VALUE_OPCODE(name, ...)                                                                    \
@@ -293,13 +401,52 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& 
 	ctx.state.current_block = block;
 	EmitLabel(ctx.state, block->Definition());
 	bool emitted_non_phi = false;
-	for (const auto& inst: *block) {
+	std::vector<const IR::Inst*> burst;
+	for (auto it = block->begin(); it != block->end();) {
+		const auto& inst = *it;
 		if (inst.GetOpcode() == IR::ValueOpcode::Phi) {
 			if (emitted_non_phi) {
 				ctx.Fail(inst, "appears after a non-Phi instruction");
 			}
 		} else {
 			emitted_non_phi = true;
+		}
+		// Coalesce consecutive ScalarAddress LoadAddressU32 (s_load_dwordx2..x16) into a single
+		// BDA page-table lookup when they share base, offset and active mask.
+		if (!ctx.state.program.dispatcher_fallback &&
+		    inst.GetOpcode() == IR::ValueOpcode::LoadAddressU32) {
+			const auto& m0 = ctx.Memory(inst);
+			if (m0.kind == IR::ResourceKind::ScalarAddress && !m0.planning_only && !m0.coherent) {
+				burst.clear();
+				burst.push_back(&inst);
+				auto next = std::next(it);
+				while (next != block->end() && burst.size() < 16u &&
+				       next->GetOpcode() == IR::ValueOpcode::LoadAddressU32) {
+					const auto& mn = ctx.Memory(*next);
+					if (mn.kind != IR::ResourceKind::ScalarAddress || mn.planning_only || mn.coherent ||
+					    mn.address_is_full != m0.address_is_full ||
+					    ((mn.offset & ~3u) != ((m0.offset & ~3u) + static_cast<uint32_t>(burst.size()) * 4u)) ||
+					    next->Arg(0).Resolve() != inst.Arg(0).Resolve() ||
+					    next->Arg(1).Resolve() != inst.Arg(1).Resolve() ||
+					    next->Arg(2).Resolve() != inst.Arg(2).Resolve() ||
+					    next->Arg(3).Resolve() != inst.Arg(3).Resolve()) {
+						break;
+					}
+					burst.push_back(&*next);
+					++next;
+				}
+				if (burst.size() >= 2u) {
+					ctx.state.lane_half = 0;
+					EmitScalarBdaBurst(ctx, burst);
+					if (ctx.other_half != nullptr) {
+						for (const auto* b: burst) {
+							ctx.other_half->Define(*b, ctx.Result(*b));
+						}
+					}
+					it = next;
+					continue;
+				}
+			}
 		}
 		for (uint32_t half = 0; half < ctx.state.lane_count; half++) {
 			auto& lane          = half == 0 ? ctx : *ctx.other_half;
@@ -312,6 +459,7 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& 
 			}
 		}
 		ctx.state.lane_half = 0;
+		++it;
 	}
 }
 

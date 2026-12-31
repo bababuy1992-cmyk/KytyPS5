@@ -453,9 +453,12 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			if (FoldBinary(inst, [](uint32_t a, uint32_t b) { return a - b; })) {
 				return;
 			}
+			const auto lhs = Arg(inst, 0);
 			const auto rhs = Arg(inst, 1);
 			if (IsImmediate(rhs, Type::U32) && rhs.U32() == 0u) {
-				Replace(inst, Arg(inst, 0));
+				Replace(inst, lhs);
+			} else if (lhs == rhs) {
+				Replace(inst, Value(0u));
 			}
 			return;
 		}
@@ -470,8 +473,14 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			return;
 		}
 		case ValueOpcode::IMul32:
-			if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a * b; })) {
-				ReplaceBinaryIdentity(inst, Type::U32, 1u);
+			if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a * b; }) &&
+			    !ReplaceBinaryIdentity(inst, Type::U32, 1u)) {
+				const auto lhs = Arg(inst, 0);
+				const auto rhs = Arg(inst, 1);
+				if ((IsImmediate(lhs, Type::U32) && lhs.U32() == 0u) ||
+				    (IsImmediate(rhs, Type::U32) && rhs.U32() == 0u)) {
+					Replace(inst, Value(0u));
+				}
 			}
 			return;
 		case ValueOpcode::WqmU64: {
@@ -567,6 +576,10 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 		case ValueOpcode::BitwiseAnd32:
 			if (FoldBinary(inst, [](uint32_t a, uint32_t b) { return a & b; }) ||
 			    ReplaceBinaryIdentity(inst, Type::U32, UINT32_MAX)) return;
+			if (Arg(inst, 0) == Arg(inst, 1)) {
+				Replace(inst, Arg(inst, 0));
+				return;
+			}
 			for (uint32_t arm = 0; arm < 2u; ++arm) {
 				const auto mask = Arg(inst, arm);
 				if (!IsImmediate(mask, Type::U32)) continue;
@@ -600,9 +613,14 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 		case ValueOpcode::BitwiseXor32:
 			if (!FoldBinary(inst, [opcode = inst.GetOpcode()](uint32_t a, uint32_t b) {
 				    return opcode == ValueOpcode::BitwiseOr32 ? a | b : a ^ b;
-			    }) && !ReplaceBinaryIdentity(inst, Type::U32, 0u) &&
-			    IsComplementPair(inst, ValueOpcode::BitwiseNot32)) {
-				Replace(inst, Value(UINT32_MAX));
+			    }) && !ReplaceBinaryIdentity(inst, Type::U32, 0u)) {
+				if (Arg(inst, 0) == Arg(inst, 1)) {
+					Replace(inst, inst.GetOpcode() == ValueOpcode::BitwiseOr32
+					                  ? Arg(inst, 0)
+					                  : Value(0u));
+				} else if (IsComplementPair(inst, ValueOpcode::BitwiseNot32)) {
+					Replace(inst, Value(UINT32_MAX));
+				}
 			}
 			return;
 		case ValueOpcode::BitwiseNot32: {
@@ -656,13 +674,47 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			FoldBinary(inst, [](uint32_t a, uint32_t b) { return std::max(a, b); });
 			return;
 		case ValueOpcode::IEqual32:
-			if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a == b; }))
+			if (Arg(inst, 0) == Arg(inst, 1)) {
+				Replace(inst, Value(true));
+			} else if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a == b; })) {
 				FoldZeroComparison(block, instruction, worklist);
+			}
 			return;
 		case ValueOpcode::INotEqual32:
-			if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a != b; }))
+			if (Arg(inst, 0) == Arg(inst, 1)) {
+				Replace(inst, Value(false));
+			} else if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a != b; })) {
 				FoldZeroComparison(block, instruction, worklist);
+			}
 			return;
+		case ValueOpcode::FPAbs32: {
+			const auto value = Arg(inst, 0);
+			if (IsImmediate(value, Type::F32)) {
+				Replace(inst, Value::F32(std::bit_cast<float>(
+				                  std::bit_cast<uint32_t>(value.F32Value()) & 0x7fffffffu)));
+			}
+			return;
+		}
+		case ValueOpcode::FPNeg32: {
+			const auto value = Arg(inst, 0);
+			if (IsImmediate(value, Type::F32)) {
+				Replace(inst, Value::F32(std::bit_cast<float>(
+				                  std::bit_cast<uint32_t>(value.F32Value()) ^ 0x80000000u)));
+			} else if (auto* producer = value.TryInstruction();
+			           producer != nullptr && producer->GetOpcode() == ValueOpcode::FPNeg32) {
+				Replace(inst, producer->Arg(0));
+			}
+			return;
+		}
+		case ValueOpcode::FPSaturate32: {
+			const auto value = Arg(inst, 0);
+			if (IsImmediate(value, Type::F32)) {
+				const float f = value.F32Value();
+				const float clamped = (f >= 0.0f) ? (f <= 1.0f ? f : 1.0f) : 0.0f;
+				Replace(inst, Value::F32(clamped));
+			}
+			return;
+		}
 		case ValueOpcode::ULessThan32:
 			FoldBinary(inst, [](uint32_t a, uint32_t b) { return a < b; });
 			return;

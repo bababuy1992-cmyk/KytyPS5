@@ -155,7 +155,7 @@ void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, 
 	vk::ImageCreateInfo create {};
 	create.sType         = vk::StructureType::eImageCreateInfo;
 	create.imageType     = vk::ImageType::e2D;
-	create.extent        = {extent.width, extent.height, 1};
+	create.extent        = vk::Extent3D {extent.width, extent.height, 1};
 	create.mipLevels     = 1;
 	create.arrayLayers   = 1;
 	create.format        = format;
@@ -215,8 +215,8 @@ void Presenter::Frame::CopyFrom(CommandBuffer& command_buffer, Image& source) {
 	vk::ImageCopy copy {};
 	copy.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
 	copy.dstSubresource = copy.srcSubresource;
-	copy.extent         = {std::min(source.backing.extent.width, image.extent.width),
-	                       std::min(source.backing.extent.height, image.extent.height), 1};
+	copy.extent         = vk::Extent3D {std::min(source.backing.extent.width, image.extent.width),
+	                                      std::min(source.backing.extent.height, image.extent.height), 1};
 	command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal, image.image,
 	                  vk::ImageLayout::eTransferDstOptimal, copy);
 }
@@ -378,7 +378,7 @@ void Swapchain::Create() {
 	// during creation, the next presentation will detect the newer size.
 	{
 		Common::LockGuard lock(m_window.mutex);
-		m_window_extent = {graphics.screen_width, graphics.screen_height};
+		m_window_extent = vk::Extent2D {graphics.screen_width, graphics.screen_height};
 	}
 	EXIT_IF(m_window_extent.width == 0);
 	EXIT_IF(m_window_extent.height == 0);
@@ -467,7 +467,7 @@ void Swapchain::Create() {
 		view.image                           = m_images[i];
 		view.viewType                        = vk::ImageViewType::e2D;
 		view.format                          = m_format;
-		view.components                      = {};
+		view.components                      = vk::ComponentMapping {};
 		view.subresourceRange.aspectMask     = vk::ImageAspectFlagBits::eColor;
 		view.subresourceRange.baseArrayLayer = 0;
 		view.subresourceRange.baseMipLevel   = 0;
@@ -541,8 +541,8 @@ void Swapchain::Destroy() {
 
 	m_handle        = nullptr;
 	m_format        = vk::Format::eUndefined;
-	m_extent        = {};
-	m_window_extent = {};
+	m_extent        = vk::Extent2D {};
+	m_window_extent = vk::Extent2D {};
 	m_frame_index   = 0;
 	m_images.clear();
 	m_image_views.clear();
@@ -811,26 +811,40 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		}
 	}
 	if (blit_source) {
-		vk::ImageBlit region {};
-		region.srcSubresource.aspectMask     = vk::ImageAspectFlagBits::eColor;
-		region.srcSubresource.mipLevel       = 0;
-		region.srcSubresource.baseArrayLayer = 0;
-		region.srcSubresource.layerCount     = 1;
-		region.srcOffsets[1].x               = static_cast<int>(source->image.extent.width);
-		region.srcOffsets[1].y               = static_cast<int>(source->image.extent.height);
-		region.srcOffsets[1].z               = 1;
-		region.dstSubresource.aspectMask     = vk::ImageAspectFlagBits::eColor;
-		region.dstSubresource.mipLevel       = 0;
-		region.dstSubresource.baseArrayLayer = 0;
-		region.dstSubresource.layerCount     = 1;
-		region.dstOffsets[0].x = game_rect.offset.x;
-		region.dstOffsets[0].y = game_rect.offset.y;
-		region.dstOffsets[1].x = game_rect.offset.x + static_cast<int>(game_rect.extent.width);
-		region.dstOffsets[1].y = game_rect.offset.y + static_cast<int>(game_rect.extent.height);
-		region.dstOffsets[1].z               = 1;
-		vk_command.blitImage(source->image.image, vk::ImageLayout::eTransferSrcOptimal,
-		                     m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal, 1,
-		                     &region, vk::Filter::eLinear);
+		const bool exact_copy = source->image.format == m_format &&
+		                        source->image.extent.width == game_rect.extent.width &&
+		                        source->image.extent.height == game_rect.extent.height;
+		if (exact_copy) {
+			vk::ImageCopy copy {};
+			copy.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+			copy.dstSubresource = copy.srcSubresource;
+			copy.dstOffset      = vk::Offset3D {game_rect.offset.x, game_rect.offset.y, 0};
+			copy.extent         = vk::Extent3D {game_rect.extent.width, game_rect.extent.height, 1};
+			vk_command.copyImage(source->image.image, vk::ImageLayout::eTransferSrcOptimal,
+			                     m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal, 1,
+			                     &copy);
+		} else {
+			vk::ImageBlit region {};
+			region.srcSubresource.aspectMask     = vk::ImageAspectFlagBits::eColor;
+			region.srcSubresource.mipLevel       = 0;
+			region.srcSubresource.baseArrayLayer = 0;
+			region.srcSubresource.layerCount     = 1;
+			region.srcOffsets[1].x               = static_cast<int>(source->image.extent.width);
+			region.srcOffsets[1].y               = static_cast<int>(source->image.extent.height);
+			region.srcOffsets[1].z               = 1;
+			region.dstSubresource.aspectMask     = vk::ImageAspectFlagBits::eColor;
+			region.dstSubresource.mipLevel       = 0;
+			region.dstSubresource.baseArrayLayer = 0;
+			region.dstSubresource.layerCount     = 1;
+			region.dstOffsets[0].x = game_rect.offset.x;
+			region.dstOffsets[0].y = game_rect.offset.y;
+			region.dstOffsets[1].x = game_rect.offset.x + static_cast<int>(game_rect.extent.width);
+			region.dstOffsets[1].y = game_rect.offset.y + static_cast<int>(game_rect.extent.height);
+			region.dstOffsets[1].z               = 1;
+			vk_command.blitImage(source->image.image, vk::ImageLayout::eTransferSrcOptimal,
+			                     m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal, 1,
+			                     &region, vk::Filter::eLinear);
+		}
 	}
 
 	vk::ImageMemoryBarrier to_present {};
@@ -838,7 +852,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	to_present.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
 	to_present.dstAccessMask       = draw_attachment ? vk::AccessFlagBits::eColorAttachmentRead |
 	                                                       vk::AccessFlagBits::eColorAttachmentWrite
-	                                                 : vk::AccessFlagBits::eMemoryRead;
+	                                                 : vk::AccessFlags {};
 	to_present.oldLayout           = vk::ImageLayout::eTransferDstOptimal;
 	to_present.newLayout           = draw_attachment ? vk::ImageLayout::eColorAttachmentOptimal
 	                                                 : vk::ImageLayout::ePresentSrcKHR;
@@ -852,7 +866,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	to_present.subresourceRange.layerCount     = 1;
 	vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 	                           draw_attachment ? vk::PipelineStageFlagBits::eColorAttachmentOutput
-	                                           : vk::PipelineStageFlagBits::eAllCommands,
+	                                           : vk::PipelineStageFlagBits::eBottomOfPipe,
 	                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1,
 	                           &to_present);
 	if (draw_attachment) {
@@ -880,10 +894,10 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		if (draw_system_overlay) {
 			m_system_overlay->Record(vk_command, m_image_views[m_image_index]);
 		}
-		to_present.dstAccessMask = vk::AccessFlagBits::eMemoryRead;
+		to_present.dstAccessMask = {};
 		to_present.newLayout     = vk::ImageLayout::ePresentSrcKHR;
 		vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
-		                           vk::PipelineStageFlagBits::eAllCommands,
+		                           vk::PipelineStageFlagBits::eBottomOfPipe,
 		                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1,
 		                           &to_present);
 	}
