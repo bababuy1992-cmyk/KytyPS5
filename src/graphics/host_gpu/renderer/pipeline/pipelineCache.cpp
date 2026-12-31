@@ -135,21 +135,26 @@ void DumpShader(std::span<const uint32_t> words, const std::string& name) {
 
 void OptimizeShaderSpirv(std::vector<uint32_t>& spirv) {
 	if (spirv.size() <= 5u) return;
+	bool has_calls = false;
+	for (size_t i = 5; i < spirv.size();) {
+		const uint32_t op = spirv[i] & 0xffffu;
+		const uint32_t wc = spirv[i] >> 16u;
+		if (wc == 0 || i + wc > spirv.size()) break;
+		if (op == 57u) { has_calls = true; break; }
+		i += wc;
+	}
 	spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_3);
 	optimizer.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t&, const char*) {});
-	optimizer.RegisterPass(spvtools::CreateEliminateDeadFunctionsPass());
-	optimizer.RegisterPass(spvtools::CreateInlineExhaustivePass());
+	if (has_calls) {
+		optimizer.RegisterPass(spvtools::CreateEliminateDeadFunctionsPass());
+		optimizer.RegisterPass(spvtools::CreateInlineExhaustivePass());
+	}
 	optimizer.RegisterPass(spvtools::CreateDeadBranchElimPass());
 	optimizer.RegisterPass(spvtools::CreateLocalSingleBlockLoadStoreElimPass());
-	optimizer.RegisterPass(spvtools::CreateLocalSingleStoreElimPass());
-	optimizer.RegisterPass(spvtools::CreateCCPPass());
-	optimizer.RegisterPass(spvtools::CreateSimplificationPass());
 	optimizer.RegisterPass(spvtools::CreateRedundancyEliminationPass());
-	optimizer.RegisterPass(spvtools::CreateDeadBranchElimPass());
 	optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass());
 	optimizer.RegisterPass(spvtools::CreateCFGCleanupPass());
 	optimizer.RegisterPass(spvtools::CreateBlockMergePass());
-	optimizer.RegisterPass(spvtools::CreateCompactIdsPass());
 	spvtools::OptimizerOptions opt_options;
 	opt_options.set_run_validator(false);
 	std::vector<uint32_t> optimized;

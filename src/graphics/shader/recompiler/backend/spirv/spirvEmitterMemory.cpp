@@ -2022,7 +2022,8 @@ void EmitScalarBdaBurst(ValueEmitContext& ctx, std::span<const IR::Inst* const> 
 	const auto fast_exit = state.current_label;
 	state.builder.AddFunction(spv::OpBranch, merge_label);
 
-	// Slow path: crosses a 16 KiB page boundary or first page is unmapped; at most ONE extra lookup.
+	// Slow path (rare): crosses a 16 KiB page boundary or first page is unmapped.
+	// Use a single compact loop so the fast path stays tight in the GPU I-cache.
 	EmitLabel(state, slow_label);
 	const auto end_page_addr = Binary(
 	    state, spv::OpBitwiseAnd, TypeU64(state),
@@ -2037,24 +2038,61 @@ void EmitScalarBdaBurst(ValueEmitContext& ctx, std::span<const IR::Inst* const> 
 	const auto present1 =
 	    Binary(state, spv::OpINotEqual, TypeBool(state), bda1, ConstantU64(state, 0));
 	const auto missing = ConstantU32(state, state.program.info.bvh ? ~0u : 0u);
+
+	const auto elem_ptr_type = TypePointer(state, spv::StorageClassFunction, TypeU32(state));
+	const auto arr_var = state.bda_burst_scratch_var;
+
+	const auto loop_hdr   = state.builder.AllocateId();
+	const auto loop_body  = state.builder.AllocateId();
+	const auto loop_cont  = state.builder.AllocateId();
+	const auto loop_merge = state.builder.AllocateId();
+	const auto pre_loop   = state.current_label;
+	state.builder.AddFunction(spv::OpBranch, loop_hdr);
+
+	EmitLabel(state, loop_hdr);
+	const auto idx_phi  = state.builder.AllocateId();
+	const auto idx_next = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpPhi, TypeU32(state), idx_phi,
+	                          ConstantU32(state, 0), pre_loop, idx_next, loop_cont);
+	const auto cond = Binary(state, spv::OpULessThan, TypeBool(state), idx_phi, ConstantU32(state, count));
+	state.builder.AddFunction(spv::OpLoopMerge, loop_merge, loop_cont, spv::LoopControlMaskNone);
+	state.builder.AddFunction(spv::OpBranchConditional, cond, loop_body, loop_merge);
+
+	EmitLabel(state, loop_body);
+	const auto off = Binary(state, spv::OpShiftLeftLogical, TypeU64(state),
+	                        Unary(state, spv::OpUConvert, TypeU64(state), idx_phi),
+	                        ConstantU32(state, 2));
+	const auto in_first = Binary(state, spv::OpULessThan, TypeBool(state), off, first_page_bytes);
+	const auto is_ok    = Select(state, TypeBool(state), in_first, present0, present1);
+	const auto h_addr   = Select(
+	    state, TypeU64(state), in_first,
+	    Binary(state, spv::OpIAdd, TypeU64(state), bda0, off),
+	    Binary(state, spv::OpIAdd, TypeU64(state), bda1,
+	           Binary(state, spv::OpISub, TypeU64(state), off, first_page_bytes)));
+	const auto loaded = EmitValueOrDefaultIfCondition(state, is_ok, TypeU32(state), missing, [&]() {
+		const auto ptr = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), h_addr);
+		const auto val = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeU32(state), val, ptr,
+		                          spv::MemoryAccessAlignedMask, uint32_t {4});
+		return val;
+	});
+	const auto dst_ptr = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpAccessChain, elem_ptr_type, dst_ptr, arr_var, idx_phi);
+	state.builder.AddFunction(spv::OpStore, dst_ptr, loaded);
+	state.builder.AddFunction(spv::OpBranch, loop_cont);
+
+	EmitLabel(state, loop_cont);
+	state.builder.AddFunction(spv::OpIAdd, TypeU32(state), idx_next, idx_phi, ConstantU32(state, 1));
+	state.builder.AddFunction(spv::OpBranch, loop_hdr);
+
+	EmitLabel(state, loop_merge);
 	std::vector<uint32_t> slow_vals(count);
 	for (uint32_t i = 0; i < count; ++i) {
-		const auto off      = ConstantU64(state, uint64_t {i} * 4u);
-		const auto in_first = Binary(state, spv::OpULessThan, TypeBool(state), off, first_page_bytes);
-		const auto is_ok    = Select(state, TypeBool(state), in_first, present0, present1);
-		const auto h_addr   = Select(
-		    state, TypeU64(state), in_first,
-		    Binary(state, spv::OpIAdd, TypeU64(state), bda0, off),
-		    Binary(state, spv::OpIAdd, TypeU64(state), bda1,
-		           Binary(state, spv::OpISub, TypeU64(state), off, first_page_bytes)));
-		slow_vals[i] = EmitValueOrDefaultIfCondition(state, is_ok, TypeU32(state), missing, [&]() {
-			const auto ptr =
-			    Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), h_addr);
-			const auto val = state.builder.AllocateId();
-			state.builder.AddFunction(spv::OpLoad, TypeU32(state), val, ptr,
-			                          spv::MemoryAccessAlignedMask, uint32_t {4});
-			return val;
-		});
+		const auto p_i = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain, elem_ptr_type, p_i, arr_var, ConstantU32(state, i));
+		const auto v_i = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeU32(state), v_i, p_i);
+		slow_vals[i] = v_i;
 	}
 	const auto slow_exit = state.current_label;
 	state.builder.AddFunction(spv::OpBranch, merge_label);

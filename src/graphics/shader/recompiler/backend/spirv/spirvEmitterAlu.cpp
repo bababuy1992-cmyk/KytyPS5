@@ -250,12 +250,29 @@ uint32_t EmitUMedTri32(EmitterState& state, uint32_t arg0, uint32_t arg1, uint32
 	return EmitUMax32(state, EmitUMin32(state, arg0, arg1), high_min);
 }
 
-uint32_t EmitFPMin32(EmitterState& state, uint32_t arg0, uint32_t arg1) {
-	return EmitMinMaxF32Value(state, arg0, arg1, false);
+namespace {
+bool IsNonZeroF32Immediate(IR::Value v) {
+	v = v.Resolve();
+	if (!v.IsImmediate() || v.GetType() != IR::Type::F32) return false;
+	const uint32_t bits = std::bit_cast<uint32_t>(v.F32Value()) & 0x7fffffffu;
+	return bits != 0u && bits < 0x7f800000u;
+}
+} // namespace
+
+uint32_t EmitFPMin32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const auto a = ctx.Arg(inst, 0), b = ctx.Arg(inst, 1);
+	if (IsNonZeroF32Immediate(inst.Arg(0)) || IsNonZeroF32Immediate(inst.Arg(1))) {
+		return EmitExt(ctx.state, TypeF32(ctx.state), GLSLstd450NMin, {a, b});
+	}
+	return EmitMinMaxF32Value(ctx.state, a, b, false);
 }
 
-uint32_t EmitFPMax32(EmitterState& state, uint32_t arg0, uint32_t arg1) {
-	return EmitMinMaxF32Value(state, arg0, arg1, true);
+uint32_t EmitFPMax32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const auto a = ctx.Arg(inst, 0), b = ctx.Arg(inst, 1);
+	if (IsNonZeroF32Immediate(inst.Arg(0)) || IsNonZeroF32Immediate(inst.Arg(1))) {
+		return EmitExt(ctx.state, TypeF32(ctx.state), GLSLstd450NMax, {a, b});
+	}
+	return EmitMinMaxF32Value(ctx.state, a, b, true);
 }
 
 uint32_t EmitFPMin64(EmitterState& state, uint32_t arg0, uint32_t arg1) {

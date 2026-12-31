@@ -399,8 +399,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	const auto vk_buffer = buffer.Handle();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	const bool cs_global_hazard  = program.info.uses_dma || program.has_address_writes ||
-	                               program.info.uses_gds || bindings.shared_memory.buffer != nullptr;
+	const bool cs_global_hazard  = program.has_address_writes || program.info.uses_gds;
 	const bool cs_writes_images  = std::ranges::any_of(program.info.images, [](const auto& image) {
 		return image.written &&
 		       image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage;
@@ -408,6 +407,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	std::array<vk::Buffer, 64> written_bufs {};
 	uint32_t written_buf_count = 0;
 	bool     written_overflow  = false;
+	if (bindings.shared_memory.buffer != nullptr) {
+		written_bufs[written_buf_count++] = bindings.shared_memory.buffer;
+	}
 	for (const auto& res: program.info.buffers) {
 		if (!res.written || res.descriptor_index >= bindings.buffers.size()) continue;
 		const auto h = bindings.buffers[res.descriptor_index].buffer;
@@ -422,7 +424,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	buffer.RecordComputeDispatch(bindings.buffers,
 	                             std::span<const vk::Buffer> {written_bufs.data(), written_buf_count},
 	                             cs_global_hazard || cs_writes_images || written_overflow,
-	                             vk::PipelineStageFlagBits::eComputeShader, false, emitted_cs_barrier);
+	                             vk::PipelineStageFlagBits::eComputeShader,
+	                             program.info.uses_dma && !cs_global_hazard, emitted_cs_barrier);
 	(void)emitted_cs_barrier;
 	if (Config::GraphicsDebugDumpEnabled()) {
 		const auto sampled_images = std::count_if(

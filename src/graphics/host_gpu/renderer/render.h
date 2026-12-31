@@ -137,9 +137,11 @@ private:
 	mutable vk::Buffer             m_bound_index_buffer      = nullptr;
 	mutable vk::DeviceSize         m_bound_index_offset      = 0;
 	mutable vk::IndexType          m_bound_index_type        = vk::IndexType::eUint16;
-	mutable std::vector<vk::Buffer> m_pending_write_buffers;
-	mutable bool                   m_has_global_write_hazard = false;
-	mutable vk::PipelineStageFlags m_pending_write_stages {};
+	mutable std::array<vk::Buffer, 64> m_pending_write_buffers {};
+	mutable uint32_t                   m_pending_write_count     = 0;
+	mutable uint64_t                   m_pending_write_bloom     = 0;
+	mutable bool                       m_has_global_write_hazard = false;
+	mutable vk::PipelineStageFlags     m_pending_write_stages {};
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;

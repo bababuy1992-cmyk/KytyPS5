@@ -830,6 +830,50 @@ void EmitProgram(EmitterState& state) {
 	                          state.mesh_guest_func != 0 ? state.mesh_guest_func : state.main_func,
 	                          spv::FunctionControlMaskNone, TypeFunction(state));
 	EmitLabel(state, state.entry_label);
+	if (state.program.info.uses_dma) {
+		uint32_t max_bda_burst = 0;
+		for (const auto* block: program.blocks) {
+			for (auto it = block->begin(); it != block->end();) {
+				if (it->GetOpcode() != IR::ValueOpcode::LoadAddressU32) {
+					++it;
+					continue;
+				}
+				const auto& m0 = ctx.Memory(*it);
+				if (m0.kind != IR::ResourceKind::ScalarAddress || m0.planning_only || m0.coherent) {
+					++it;
+					continue;
+				}
+				uint32_t len = 1u;
+				auto next = std::next(it);
+				while (next != block->end() && len < 16u &&
+				       next->GetOpcode() == IR::ValueOpcode::LoadAddressU32) {
+					const auto& mn = ctx.Memory(*next);
+					if (mn.kind != IR::ResourceKind::ScalarAddress || mn.planning_only ||
+					    mn.coherent || mn.address_is_full != m0.address_is_full ||
+					    (mn.offset & ~3u) != ((m0.offset & ~3u) + len * 4u) ||
+					    next->Arg(0).Resolve() != it->Arg(0).Resolve() ||
+					    next->Arg(1).Resolve() != it->Arg(1).Resolve() ||
+					    next->Arg(2).Resolve() != it->Arg(2).Resolve() ||
+					    next->Arg(3).Resolve() != it->Arg(3).Resolve()) {
+						break;
+					}
+					++len;
+					++next;
+				}
+				if (len >= 2u && len > max_bda_burst) {
+					max_bda_burst = len;
+				}
+				it = next;
+			}
+		}
+		if (max_bda_burst >= 2u) {
+			state.bda_burst_scratch_var = state.builder.AllocateId();
+			state.builder.AddFunction(
+			    spv::OpVariable,
+			    TypeU32ArrayPointer(state, spv::StorageClassFunction, max_bda_burst),
+			    state.bda_burst_scratch_var, spv::StorageClassFunction);
+		}
+	}
 	if (state.program.info.function_lds) {
 		state.builder.AddFunction(
 		    spv::OpVariable,

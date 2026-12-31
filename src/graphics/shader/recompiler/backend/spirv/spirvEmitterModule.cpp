@@ -300,6 +300,10 @@ void DefineDescriptors(EmitterState& state) {
 		};
 		switch (kind) {
 			case IR::DescriptorBindingKind::Buffers: {
+				const bool all_buffers_readonly =
+				    !info.coherent_buffers && !info.buffers.empty() &&
+				    std::ranges::none_of(
+				        info.buffers, [](const auto& b) { return b.written || b.atomic; });
 				const std::array used {info.buffer_u8, info.buffer_u16, true, info.buffer_int64_atomics};
 				constexpr std::array names {"buffers_u8", "buffers_u16", "buffers", "buffers_u64"};
 				for (uint32_t alias = 0; alias < used.size(); ++alias) {
@@ -307,6 +311,10 @@ void DefineDescriptors(EmitterState& state) {
 					auto& buffer = state.storage_buffers[alias];
 					const auto type = StorageBufferType(state, buffer, 8u << alias);
 					buffer.variable = Define(ArrayType(type), names[alias]);
+					if (all_buffers_readonly) {
+						state.builder.AddAnnotation(spv::OpDecorate, buffer.variable,
+						                            spv::DecorationNonWritable);
+					}
 					if (info.buffer_u8 || info.buffer_u16 || info.buffer_int64_atomics) {
 						state.builder.AddAnnotation(spv::OpDecorate, buffer.variable, spv::DecorationAliased);
 					}

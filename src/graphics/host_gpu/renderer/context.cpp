@@ -34,7 +34,8 @@ void CommandBuffer::Begin() {
 	m_bound_index_buffer      = nullptr;
 	m_bound_index_offset      = 0;
 	m_bound_index_type        = vk::IndexType::eUint16;
-	m_pending_write_buffers.clear();
+	m_pending_write_count     = 0;
+	m_pending_write_bloom     = 0;
 	m_has_global_write_hazard = false;
 	m_pending_write_stages    = {};
 }
@@ -62,9 +63,15 @@ void CommandBuffer::BindIndexBuffer(vk::Buffer buffer, vk::DeviceSize offset,
 }
 
 void CommandBuffer::ClearShaderWriteHazards() const {
-	m_pending_write_buffers.clear();
+	m_pending_write_count     = 0;
+	m_pending_write_bloom     = 0;
 	m_has_global_write_hazard = false;
 	m_pending_write_stages    = {};
+}
+
+static uint64_t BufferBloomBit(vk::Buffer buffer) noexcept {
+	const auto raw = reinterpret_cast<uint64_t>(static_cast<VkBuffer>(buffer));
+	return uint64_t {1} << (((raw >> 6u) ^ (raw >> 12u)) & 63u);
 }
 
 void CommandBuffer::RecordComputeDispatch(std::span<const vk::DescriptorBufferInfo> read_buffers,
@@ -74,34 +81,42 @@ void CommandBuffer::RecordComputeDispatch(std::span<const vk::DescriptorBufferIn
                                           bool needs_hazard_barrier_before,
                                           bool& emitted_barrier) const {
 	emitted_barrier = false;
-	bool conflict = m_has_global_write_hazard || (global_hazard && !m_pending_write_buffers.empty()) ||
-	                needs_hazard_barrier_before;
-	if (!conflict && !m_pending_write_buffers.empty()) {
+	const bool has_pending = m_pending_write_count != 0;
+	bool conflict = m_has_global_write_hazard ||
+	                ((global_hazard || needs_hazard_barrier_before) && has_pending);
+	if (!conflict && has_pending) {
+		const auto end = m_pending_write_buffers.data() + m_pending_write_count;
 		for (const auto& info: read_buffers) {
-			if (info.buffer == nullptr) continue;
-			if (std::find(m_pending_write_buffers.begin(), m_pending_write_buffers.end(),
-			              info.buffer) != m_pending_write_buffers.end()) {
+			if (info.buffer == nullptr || (m_pending_write_bloom & BufferBloomBit(info.buffer)) == 0)
+				continue;
+			if (std::find(m_pending_write_buffers.data(), end, info.buffer) != end) {
 				conflict = true;
 				break;
 			}
 		}
-	}
-	if (!conflict && !m_pending_write_buffers.empty()) {
-		for (const auto buf: written_buffers) {
-			if (buf == nullptr) continue;
-			if (std::find(m_pending_write_buffers.begin(), m_pending_write_buffers.end(), buf) !=
-			    m_pending_write_buffers.end()) {
-				conflict = true;
-				break;
+		if (!conflict) {
+			for (const auto buf: written_buffers) {
+				if (buf == nullptr || (m_pending_write_bloom & BufferBloomBit(buf)) == 0) continue;
+				if (std::find(m_pending_write_buffers.data(), end, buf) != end) {
+					conflict = true;
+					break;
+				}
 			}
 		}
 	}
 	if (conflict && (m_pending_write_stages || m_has_global_write_hazard || needs_hazard_barrier_before)) {
 		const auto src = m_pending_write_stages ? m_pending_write_stages
 		                                        : vk::PipelineStageFlagBits::eAllCommands;
+		const bool indirect =
+		    static_cast<bool>(consumer_stages & vk::PipelineStageFlagBits::eDrawIndirect);
+		const vk::AccessFlags dst_access =
+		    vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite |
+		    (indirect ? vk::AccessFlagBits::eIndirectCommandRead : vk::AccessFlags {});
 		const vk::MemoryBarrier barrier {
-		    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
-		    .dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite};
+		    .srcAccessMask = m_has_global_write_hazard || !m_pending_write_stages
+		                         ? (vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite)
+		                         : vk::AccessFlagBits::eShaderWrite,
+		    .dstAccessMask = dst_access};
 		Handle().pipelineBarrier(src, consumer_stages, vk::DependencyFlags {}, 1, &barrier, 0,
 		                         nullptr, 0, nullptr);
 		ClearShaderWriteHazards();
@@ -112,10 +127,19 @@ void CommandBuffer::RecordComputeDispatch(std::span<const vk::DescriptorBufferIn
 		m_pending_write_stages |= consumer_stages;
 	} else if (!written_buffers.empty()) {
 		for (const auto buf: written_buffers) {
-			if (buf != nullptr &&
-			    std::find(m_pending_write_buffers.begin(), m_pending_write_buffers.end(), buf) ==
-			        m_pending_write_buffers.end()) {
-				m_pending_write_buffers.push_back(buf);
+			if (buf == nullptr) continue;
+			const auto bit = BufferBloomBit(buf);
+			const auto end = m_pending_write_buffers.data() + m_pending_write_count;
+			if ((m_pending_write_bloom & bit) != 0 &&
+			    std::find(m_pending_write_buffers.data(), end, buf) != end) {
+				continue;
+			}
+			if (m_pending_write_count < m_pending_write_buffers.size()) {
+				m_pending_write_buffers[m_pending_write_count++] = buf;
+				m_pending_write_bloom |= bit;
+			} else {
+				m_has_global_write_hazard = true;
+				break;
 			}
 		}
 		m_pending_write_stages |= consumer_stages;

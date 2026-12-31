@@ -629,15 +629,10 @@ void BenchComputeShaderCompileAndStats(BenchVulkan& bv) {
 		opt.RegisterPass(spvtools::CreateInlineExhaustivePass());
 		opt.RegisterPass(spvtools::CreateDeadBranchElimPass());
 		opt.RegisterPass(spvtools::CreateLocalSingleBlockLoadStoreElimPass());
-		opt.RegisterPass(spvtools::CreateLocalSingleStoreElimPass());
-		opt.RegisterPass(spvtools::CreateCCPPass());
-		opt.RegisterPass(spvtools::CreateSimplificationPass());
 		opt.RegisterPass(spvtools::CreateRedundancyEliminationPass());
-		opt.RegisterPass(spvtools::CreateDeadBranchElimPass());
 		opt.RegisterPass(spvtools::CreateAggressiveDCEPass());
 		opt.RegisterPass(spvtools::CreateCFGCleanupPass());
 		opt.RegisterPass(spvtools::CreateBlockMergePass());
-		opt.RegisterPass(spvtools::CreateCompactIdsPass());
 		spvtools::OptimizerOptions opt_opts;
 		opt_opts.set_run_validator(false);
 		std::vector<uint32_t> opt_spv;
@@ -654,11 +649,11 @@ void BenchComputeShaderCompileAndStats(BenchVulkan& bv) {
 		return spirv;
 	};
 
-	auto s_math = BuildWave64VectorMathShader(8);
+	auto s_math = BuildWave64VectorMathShader(16);
 	std::array<uint32_t, 16> ud_math {};
 	MakeBufferDesc(&ud_math[8], base + 0x10000, 64 * 1024);
 	MakeBufferDesc(&ud_math[12], base + 0x20000, 64 * 1024);
-	run_compile_bench("Wave64_VectorMath_x4", s_math, ud_math);
+	run_compile_bench("Wave64_VectorMath16_x4", s_math, ud_math);
 
 	auto s_bda = BuildBdaScalarLoadShader();
 	std::array<uint32_t, 16> ud_bda {};
@@ -751,7 +746,7 @@ void BenchComputeShaderCompileAndStats(BenchVulkan& bv) {
 		sched.Current().Handle().writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe,
 		                                        bv.timestamp_pool, 0);
 		auto cpu0 = Clock::now();
-		for (int i = 0; i < 50; ++i) {
+		for (int i = 0; i < 100; ++i) {
 			exec.DispatchDirect(sched.Current(), 256, 1, 1, 0x41u, false);
 		}
 		const double cpu_ms = std::chrono::duration<double, std::milli>(Clock::now() - cpu0).count();
@@ -759,7 +754,7 @@ void BenchComputeShaderCompileAndStats(BenchVulkan& bv) {
 		                                        bv.timestamp_pool, 1);
 		sched.Finish();
 		const double gpu_ms = bv.QueryElapsedMs();
-		std::printf("  50x VectorMath_x4 dispatches: CPU=%.3f ms | GPU=%.3f ms | b1=%u b2=%u bind=%u pushD=%u pushC=%u\n",
+		std::printf("  100x VectorMath16_x4: CPU=%.3f ms | GPU=%.3f ms | b1=%u b2=%u bind=%u pushD=%u pushC=%u\n",
 		            cpu_ms, gpu_ms, bv.barrier_count, bv.barrier2_count, bv.bind_pipe_count,
 		            bv.push_desc_count, bv.push_const_count);
 
@@ -823,6 +818,31 @@ void BenchComputeShaderCompileAndStats(BenchVulkan& bv) {
 		}
 		std::printf("  200x PingPong CS (RAW/WAW):   CPU=%.3f ms | GPU=%.3f ms | b1=%u b2=%u bind=%u pushD=%u (verified OK)\n",
 		            pp_cpu_ms, pp_gpu_ms, bv.barrier_count, bv.barrier2_count,
+		            bv.bind_pipe_count, bv.push_desc_count);
+
+		sh.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(s_bda.data()),
+		                .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+		                .wave_size = 64, .user_sgpr = 16, .tgid_x_en = true});
+		sh.SetCsUserSgpr(8, static_cast<uint32_t>(base));
+		sh.SetCsUserSgpr(9, static_cast<uint32_t>(base >> 32u));
+		set_buf(12, base + 0x30000, 4096);
+		exec.DispatchDirect(sched.Current(), 64, 1, 1, 0x41u, false);
+		sched.Finish();
+		bv.ResetCounters();
+		sched.Current().Handle().resetQueryPool(bv.timestamp_pool, 0, 2);
+		sched.Current().Handle().writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe,
+		                                        bv.timestamp_pool, 0);
+		cpu0 = Clock::now();
+		for (int i = 0; i < 100; ++i) {
+			exec.DispatchDirect(sched.Current(), 64, 1, 1, 0x41u, false);
+		}
+		const double bda_cpu_ms = std::chrono::duration<double, std::milli>(Clock::now() - cpu0).count();
+		sched.Current().Handle().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
+		                                        bv.timestamp_pool, 1);
+		sched.Finish();
+		const double bda_gpu_ms = bv.QueryElapsedMs();
+		std::printf("  100x BdaScalar_x16:          CPU=%.3f ms | GPU=%.3f ms | b1=%u b2=%u bind=%u pushD=%u\n",
+		            bda_cpu_ms, bda_gpu_ms, bv.barrier_count, bv.barrier2_count,
 		            bv.bind_pipe_count, bv.push_desc_count);
 
 		ctx.UnmapMemory(base, mem_size);
