@@ -143,6 +143,9 @@ void OptimizeShaderSpirv(std::vector<uint32_t>& spirv) {
 		if (op == 57u) { has_calls = true; break; }
 		i += wc;
 	}
+	// Giant straight-line shaders (>4096 words, no helper calls) are already cleaned up by IR passes;
+	// skipping SPIRV-Tools-opt avoids ~8-15 ms cold-compile hitches for <0.5% word savings.
+	if (!has_calls && spirv.size() > 4096u) return;
 	spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_3);
 	optimizer.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t&, const char*) {});
 	if (has_calls) {
@@ -150,8 +153,10 @@ void OptimizeShaderSpirv(std::vector<uint32_t>& spirv) {
 		optimizer.RegisterPass(spvtools::CreateInlineExhaustivePass());
 	}
 	optimizer.RegisterPass(spvtools::CreateDeadBranchElimPass());
-	optimizer.RegisterPass(spvtools::CreateLocalSingleBlockLoadStoreElimPass());
-	optimizer.RegisterPass(spvtools::CreateRedundancyEliminationPass());
+	if (has_calls || spirv.size() <= 2048u) {
+		optimizer.RegisterPass(spvtools::CreateLocalSingleBlockLoadStoreElimPass());
+		optimizer.RegisterPass(spvtools::CreateRedundancyEliminationPass());
+	}
 	optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass());
 	optimizer.RegisterPass(spvtools::CreateCFGCleanupPass());
 	optimizer.RegisterPass(spvtools::CreateBlockMergePass());
