@@ -103,6 +103,12 @@ public:
 
 	void BindPipeline(vk::PipelineBindPoint bind_point, vk::Pipeline pipeline) const;
 	void BindIndexBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::IndexType type) const;
+	void BindDescriptorSet(vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
+	                       vk::DescriptorSet set) const;
+	[[nodiscard]] vk::DescriptorSet LookupCachedDescriptorSet(uint64_t hash, vk::DescriptorSetLayout layout,
+	                                                          uint64_t pool_epoch) const noexcept;
+	void StoreCachedDescriptorSet(uint64_t hash, vk::DescriptorSetLayout layout,
+	                              vk::DescriptorSet set, uint64_t pool_epoch) const noexcept;
 	void RecordComputeDispatch(std::span<const vk::DescriptorBufferInfo> read_buffers,
 	                           std::span<const vk::Buffer> written_buffers,
 	                           bool global_hazard, vk::PipelineStageFlags consumer_stages,
@@ -132,8 +138,19 @@ private:
 	vk::CommandBuffer   m_buffer = nullptr;
 	mutable RenderState            m_render_state;
 	mutable bool                   m_rendering               = false;
-	mutable vk::Pipeline           m_bound_graphics_pipeline = nullptr;
-	mutable vk::Pipeline           m_bound_compute_pipeline  = nullptr;
+	struct CachedDescriptorSet {
+		uint64_t                hash   = 0;
+		vk::DescriptorSetLayout layout = nullptr;
+		vk::DescriptorSet       set    = nullptr;
+	};
+	mutable vk::Pipeline                       m_bound_graphics_pipeline = nullptr;
+	mutable vk::Pipeline                       m_bound_compute_pipeline  = nullptr;
+	mutable vk::DescriptorSet                  m_bound_graphics_desc_set = nullptr;
+	mutable vk::PipelineLayout                 m_bound_graphics_desc_layout = nullptr;
+	mutable vk::DescriptorSet                  m_bound_compute_desc_set  = nullptr;
+	mutable vk::PipelineLayout                 m_bound_compute_desc_layout = nullptr;
+	mutable uint64_t                           m_desc_cache_epoch        = UINT64_MAX;
+	mutable std::array<CachedDescriptorSet, 64> m_desc_set_cache {};
 	mutable vk::Buffer             m_bound_index_buffer      = nullptr;
 	mutable vk::DeviceSize         m_bound_index_offset      = 0;
 	mutable vk::IndexType          m_bound_index_type        = vk::IndexType::eUint16;

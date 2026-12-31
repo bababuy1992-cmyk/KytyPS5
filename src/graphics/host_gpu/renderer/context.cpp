@@ -29,8 +29,13 @@ void CommandBuffer::Begin() {
 	auto result = buffer.begin(&begin_info);
 
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
-	m_bound_graphics_pipeline = nullptr;
-	m_bound_compute_pipeline  = nullptr;
+	m_bound_graphics_pipeline    = nullptr;
+	m_bound_compute_pipeline     = nullptr;
+	m_bound_graphics_desc_set    = nullptr;
+	m_bound_graphics_desc_layout = nullptr;
+	m_bound_compute_desc_set     = nullptr;
+	m_bound_compute_desc_layout  = nullptr;
+	m_desc_cache_epoch           = UINT64_MAX;
 	m_bound_index_buffer      = nullptr;
 	m_bound_index_offset      = 0;
 	m_bound_index_type        = vk::IndexType::eUint16;
@@ -48,6 +53,46 @@ void CommandBuffer::BindPipeline(vk::PipelineBindPoint bind_point, vk::Pipeline 
 	}
 	cached = pipeline;
 	Handle().bindPipeline(bind_point, pipeline);
+}
+
+void CommandBuffer::BindDescriptorSet(vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
+                                      vk::DescriptorSet set) const {
+	auto& cached_set = bind_point == vk::PipelineBindPoint::eCompute ? m_bound_compute_desc_set
+	                                                                 : m_bound_graphics_desc_set;
+	auto& cached_layout = bind_point == vk::PipelineBindPoint::eCompute
+	                          ? m_bound_compute_desc_layout
+	                          : m_bound_graphics_desc_layout;
+	if (cached_set == set && cached_layout == layout) {
+		return;
+	}
+	cached_set    = set;
+	cached_layout = layout;
+	Handle().bindDescriptorSets(bind_point, layout, 0, 1, &set, 0, nullptr);
+}
+
+vk::DescriptorSet CommandBuffer::LookupCachedDescriptorSet(uint64_t hash,
+                                                           vk::DescriptorSetLayout layout,
+                                                           uint64_t pool_epoch) const noexcept {
+	if (m_desc_cache_epoch != pool_epoch) {
+		m_desc_set_cache.fill({});
+		m_desc_cache_epoch = pool_epoch;
+		return nullptr;
+	}
+	const auto& entry = m_desc_set_cache[hash & (m_desc_set_cache.size() - 1u)];
+	if (entry.hash == hash && entry.layout == layout && entry.set != nullptr) {
+		return entry.set;
+	}
+	return nullptr;
+}
+
+void CommandBuffer::StoreCachedDescriptorSet(uint64_t hash, vk::DescriptorSetLayout layout,
+                                             vk::DescriptorSet set,
+                                             uint64_t pool_epoch) const noexcept {
+	if (m_desc_cache_epoch != pool_epoch) {
+		m_desc_set_cache.fill({});
+		m_desc_cache_epoch = pool_epoch;
+	}
+	m_desc_set_cache[hash & (m_desc_set_cache.size() - 1u)] = {hash, layout, set};
 }
 
 void CommandBuffer::BindIndexBuffer(vk::Buffer buffer, vk::DeviceSize offset,

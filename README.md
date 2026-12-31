@@ -45,7 +45,16 @@ native PC GPU pipelines.
   utility buffer (`e3726f20`, `5383a9cc`).
 - **Lock-free fast-path** in `CommandScheduler::PopPendingOperations()` (`5383a9cc`).
 - **Leaner `SPIRV-Tools-opt` pipeline** that runs `EliminateDeadFunctions` / `InlineExhaustive`
-  only when `OpFunctionCall` is present and drops redundant passes (`5383a9cc`).
+  only when `OpFunctionCall` is present, restricts `LocalSingleBlockLoadStoreElim` /
+  `RedundancyElimination` to small shaders (`<=2048` words) or shaders with calls, and skips the
+  optimizer on giant straight-line shaders (`>4096` words) to avoid ~8–15 ms compile hitches
+  (`5383a9cc`, `699e8982`).
+- **Per-command-buffer `VkDescriptorSet` cache & bind deduplication** (pool-epoch-tracked, 64-slot)
+  for GPUs without `VK_KHR_push_descriptor`, plus **trimmed `vkCmdPushConstants`** byte ranges
+  (Wave 4).
+- **Tighter `BufferCache::DownloadBufferMemory` barriers & window** (`DownloadWindowSize` `512 KiB
+  → 64 KiB`, exact `min..max` buffer barrier range, `eHost`-only `dstStageMask` for `eHostRead`)
+  (Wave 4).
 - **Persistent shader cache enabled by default** (`shader_cache_enabled = true`, `e3726f20`).
 - **GCC 16 Linux build fixes** (explicit `vk::` types, `Ngs2RackOptionUnion` constructor,
   `WIN32`-only static `libstdc++`/`libgcc`, `e3726f20`).
@@ -59,18 +68,18 @@ native PC GPU pipelines.
   benchmarked back-to-back in a shared A/B harness (1 warmup + median of 7 runs on GPU timestamps).
   Values for `5383a9cc` are the median of 7 runs of `graphics_perf_bench`.
 
-| Metric | Upstream (`d3e32515`) | Wave 1 (`e3726f20`) | Wave 2–3 (`5383a9cc`) | vs. Upstream |
-|---|---:|---:|---:|---|
-| **`Wave64_VectorMath16_x4`** (words / insts) | 7162 / 1449 | 3491 / 706 | **2173 / 435** | **−69.7% / −70.0%** |
-| **`Wave64_BdaScalar_x16`** (words / insts / `br`) | 2108 / 490 / 19 | 2160 / 482 / 20 | **1361 / 309 / 6** | **−35.4% / −36.9% / −68.4%** |
-| **`Wave64_CrossHalfUniform`** (words / insts) | 1694 / 342 | 980 / 205 | **1005 / 210** | **−40.7% / −38.6%** |
-| **Compile `VectorMath16_x4`** (µs) | 335 | 2353 | **781** | 3.0× faster than Wave 1 |
-| **Compile `BdaScalar_x16`** (µs) | 111 | 1516 | **275** | 5.5× faster than Wave 1 |
-| **Compile `CrossHalfUniform`** (µs) | 150 | 868 | **429** | 2.0× faster than Wave 1 |
-| **GPU `100× VectorMath16_x4`** (ms) | 2.688 | 2.348 | **1.868** | **1.44× faster (−30.5%)** |
-| **GPU `200× Independent_8buf`** (ms) | 0.468 | 0.133 | **0.187\*** | **2.50× faster (−60.0%)** |
-| **GPU `200× PingPong_RAW_WAW`** (ms) | 0.523 | 0.478 | **0.333** | **1.57× faster (−36.3%)** |
-| **GPU `100× BdaScalar_x16`** (ms) | 1.378 | 0.496 | **0.311** | **4.43× faster (−77.4%)** |
+| Metric | Upstream (`d3e32515`) | Wave 1 (`e3726f20`) | Wave 2–3 (`5383a9cc`) | Wave 4 (latest) | vs. Upstream |
+|---|---:|---:|---:|---:|---|
+| **`Wave64_VectorMath16_x4`** (words / insts) | 7162 / 1449 | 3491 / 706 | 2173 / 435 | **2173 / 435** | **−69.7% / −70.0%** |
+| **`Wave64_BdaScalar_x16`** (words / insts / `br`) | 2108 / 490 / 19 | 2160 / 482 / 20 | 1361 / 309 / 6 | **1361 / 309 / 6** | **−35.4% / −36.9% / −68.4%** |
+| **`Wave64_CrossHalfUniform`** (words / insts) | 1694 / 342 | 980 / 205 | 1005 / 210 | **1005 / 210** | **−40.7% / −38.6%** |
+| **Compile `VectorMath16_x4`** (µs) | 335 | 2353 | 781 | **776** | 3.0× faster than Wave 1 |
+| **Compile `BdaScalar_x16`** (µs) | 111 | 1516 | 275 | **261** | 5.8× faster than Wave 1 |
+| **Compile `CrossHalfUniform`** (µs) | 150 | 868 | 429 | **411** | 2.1× faster than Wave 1 |
+| **GPU `100× VectorMath16_x4`** (ms) | 2.688 | 2.348 | 1.868 | **1.798** | **1.49× faster (−33.1%)** |
+| **GPU `200× Independent_8buf`** (ms) | 0.468 | 0.133 | 0.187\* | **0.188\*** | **2.49× faster (−59.8%)** |
+| **GPU `200× PingPong_RAW_WAW`** (ms) | 0.523 | 0.478 | 0.333 | **0.320** | **1.63× faster (−38.8%)** |
+| **GPU `100× BdaScalar_x16`** (ms) | 1.378 | 0.496 | 0.311 | **0.286** | **4.82× faster (−79.2%)** |
 
 > \*In `graphics_perf_bench`, `200× Independent CS (8 bufs)` records `b1=40 b2=16` barriers (vs.
 > `b1=24` and `0.133 ms` in the standalone A/B harness for `e3726f20`).
@@ -85,6 +94,22 @@ counts also dropped sharply:
 > **Trade-off:** First-time shader compilation is slower than upstream because of `SPIRV-Tools-opt`
 > (cut down 2.0–5.5× in Wave 2–3). With the shader cache enabled by default, this cost is paid
 > only once per shader.
+
+### Battle / Weak-Spot Stress Test Results (Intel Iris Xe, `push_desc=0`)
+
+| Stress Test | Result | Key Measurement |
+|---|---|---|
+| **SPIR-V 1.3 validation** (`spvtools::Validate`, pre- & post-opt) | **PASS (5/5)** | `BdaScalar_x16`, `HeavyMath_128x`, `MinMax_NonZeroConst`, `MinMax_SignedZeroConst`, `CrossHalfUniform` |
+| **BDA 16 KiB page-boundary crossing** (`OpLoopMerge` slow-path) | **PASS** | `17560 == 17560`; partial unmapped 2nd page `46 == 46`; slow-path `0.598 ms` vs fast-path `0.301 ms` (`1.99×`) |
+| **Cross-path RAW hazard** (`SSBO write → read-only BDA`) | **PASS** | `4096 == 4096` with narrow `eShaderWrite → eShaderRead \| eShaderWrite` barrier |
+| **>64 pending write-buffer overflow** (`60 / 80 / 128` buffers) | **PASS (3/3)** | `0.045 / 0.057 / 0.084 ms` GPU, clean fallback to global hazard |
+| **`NMin` / `NMax` bit-exactness** (`NaN`, `±Inf`, `±0`, `±denorm`) | **PASS (20/20)** | Bit-exact under RDNA2 default `float_mode=0` (FTZ) |
+| **Descriptor set cache (`200× alternating CS`, 8 bufs)** | **PASS** (`bad=0`) | `vkUpdateDescriptorSets`: **`200 → 8` (−96.0%)**; `GPU=0.325 ms` |
+| **Descriptor set cache (`200× same-binding CS`)** | **PASS** | `vkUpdateDescriptorSets`: **`200 → 1` (−99.5%)**; `vkCmdBindDescriptorSets`: **`200 → 1` (−99.5%)** |
+| **16 MiB `DWORDX4` full streaming copy** (4,194,304 dwords) | **PASS** (`bad=0`) | **`18.3 GB/s`** R+W vs native `vkCmdCopyBuffer` **`11.5–12.7 GB/s`** |
+| **Dynamic `4 KiB` CPU→GPU upload churn** (`100×`) | **PASS** | `1.197 ms` total (`0.012 ms/iter`) |
+| **GPU→CPU `ReadMemory` stalls** (`50×`) | **PASS** | `9.307 ms → 9.114 ms` (`0.182 ms/stall`, submit+fence-bound on Iris Xe) |
+| **Heavy compute (`20× HeavyMath_128x`)** | **PASS** | `128 WGs × 64 threads × 128 iters`: `0.240 ms` GPU |
 
 ### Verification
 

@@ -78,6 +78,7 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 	}
 
 	m_sets.clear();
+	++m_pool_epoch;
 	auto& fresh_batch       = m_sets[layout];
 	allocate.descriptorPool = m_current_pool;
 	EXIT_IF(!fill(fresh_batch));

@@ -945,7 +945,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	auto                           vk_buffer              = buffer.Handle();
 	size_t                         image_descriptor_count = 0;
 	ShaderRecompiler::IR::PushData push_data;
-	bool                           has_push_data = false;
+	bool                           has_push_data   = false;
+	uint32_t                       push_end_dword  = 0;
 	for (const auto* prepared: prepared_bindings) {
 		const auto& program = prepared->runtime->module->info;
 		for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
@@ -1092,15 +1093,19 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 
 		if (program.bindings.UsesPushData()) {
-			std::ranges::copy(prepared->shader_data,
-			                  push_data.dwords.begin() + program.bindings.push_data_start_dword);
+			const auto start = program.bindings.push_data_start_dword;
+			std::ranges::copy(prepared->shader_data, push_data.dwords.begin() + start);
+			push_end_dword = std::max(
+			    push_end_dword,
+			    std::min<uint32_t>(ShaderRecompiler::IR::PushData::DwordCount,
+			                       start + static_cast<uint32_t>(prepared->shader_data.size())));
 			has_push_data = true;
 		}
 	}
 
-	if (has_push_data) {
+	if (has_push_data && push_end_dword != 0) {
 		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
-		                        sizeof(push_data), push_data.dwords.data());
+		                        push_end_dword * sizeof(uint32_t), push_data.dwords.data());
 	}
 
 	if (!m_descriptor_writes.empty()) {
@@ -1109,15 +1114,51 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			                               static_cast<uint32_t>(m_descriptor_writes.size()),
 			                               m_descriptor_writes.data());
 		} else {
-			const auto set = m_context.GetDescriptorHeap().Commit(pipeline.descriptor_set_layout);
-			for (auto& write: m_descriptor_writes) {
-				write.dstSet = set;
+			uint64_t hash = 0x9e3779b97f4a7c15ull;
+			auto mix = [&hash](uint64_t v) noexcept {
+				v ^= v >> 30u;
+				v *= 0xbf58476d1ce4e5b9ull;
+				v ^= v >> 27u;
+				v *= 0x94d049bb133111ebull;
+				v ^= v >> 31u;
+				hash ^= v + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
+			};
+			mix(reinterpret_cast<uint64_t>(static_cast<VkDescriptorSetLayout>(pipeline.descriptor_set_layout)));
+			mix(m_descriptor_writes.size());
+			for (const auto& w: m_descriptor_writes) {
+				mix((uint64_t {w.dstBinding} << 32u) | (uint64_t {w.dstArrayElement} << 16u) |
+				    uint64_t {w.descriptorCount});
+				mix(static_cast<uint64_t>(w.descriptorType));
+				if (w.pBufferInfo != nullptr) {
+					for (uint32_t i = 0; i < w.descriptorCount; ++i) {
+						const auto& b = w.pBufferInfo[i];
+						mix(reinterpret_cast<uint64_t>(static_cast<VkBuffer>(b.buffer)));
+						mix(b.offset);
+						mix(b.range);
+					}
+				} else if (w.pImageInfo != nullptr) {
+					for (uint32_t i = 0; i < w.descriptorCount; ++i) {
+						const auto& im = w.pImageInfo[i];
+						mix(reinterpret_cast<uint64_t>(static_cast<VkImageView>(im.imageView)));
+						mix(reinterpret_cast<uint64_t>(static_cast<VkSampler>(im.sampler)));
+						mix(static_cast<uint64_t>(im.imageLayout));
+					}
+				}
 			}
-			m_context.GetGraphics().device.updateDescriptorSets(
-			    static_cast<uint32_t>(m_descriptor_writes.size()), m_descriptor_writes.data(), 0,
-			    nullptr);
-			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, 0, 1, &set,
-			                             0, nullptr);
+			auto& heap = m_context.GetDescriptorHeap();
+			const uint64_t epoch = heap.PoolEpoch();
+			auto set = buffer.LookupCachedDescriptorSet(hash, pipeline.descriptor_set_layout, epoch);
+			if (set == nullptr) {
+				set = heap.Commit(pipeline.descriptor_set_layout);
+				for (auto& write: m_descriptor_writes) {
+					write.dstSet = set;
+				}
+				m_context.GetGraphics().device.updateDescriptorSets(
+				    static_cast<uint32_t>(m_descriptor_writes.size()), m_descriptor_writes.data(), 0,
+				    nullptr);
+				buffer.StoreCachedDescriptorSet(hash, pipeline.descriptor_set_layout, set, epoch);
+			}
+			buffer.BindDescriptorSet(pipeline_bind_point, pipeline.pipeline_layout, set);
 		}
 	}
 }

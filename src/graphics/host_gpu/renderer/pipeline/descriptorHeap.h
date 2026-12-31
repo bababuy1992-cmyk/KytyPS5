@@ -20,6 +20,7 @@ public:
 	KYTY_CLASS_NO_COPY(DescriptorHeap);
 
 	[[nodiscard]] vk::DescriptorSet Commit(vk::DescriptorSetLayout layout);
+	[[nodiscard]] uint64_t          PoolEpoch() const noexcept { return m_pool_epoch; }
 
 private:
 	static constexpr uint32_t DescriptorSetBatch = 32;
@@ -34,6 +35,7 @@ private:
 	GraphicContext&                                     m_graphics;
 	MasterSemaphore&                                    m_master_semaphore;
 	vk::DescriptorPool                                  m_current_pool = nullptr;
+	uint64_t                                            m_pool_epoch   = 0;
 	std::deque<std::pair<vk::DescriptorPool, uint64_t>> m_pending_pools;
 	std::unordered_map<vk::DescriptorSetLayout, Batch>  m_sets;
 };
