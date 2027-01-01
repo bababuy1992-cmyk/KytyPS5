@@ -959,7 +959,12 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				image_descriptor_count += count;
 			}
 		}
-		EXIT_IF(!(pipeline.push_stages & NativeShaderStage(program.stage)));
+		const auto effective_stage =
+		    (mesh_fb_header != nullptr && program.stage == ShaderType::Mesh &&
+		     pipeline_bind_point == vk::PipelineBindPoint::eCompute)
+		        ? vk::ShaderStageFlagBits::eCompute
+		        : NativeShaderStage(program.stage);
+		EXIT_IF(!(pipeline.push_stages & effective_stage));
 	}
 	if (pipeline.uses_image_heap) {
 		m_context.GetImageHeap().Commit(buffer, pipeline_bind_point, pipeline.pipeline_layout);
@@ -975,7 +980,12 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		if (descriptors.gds.buffer != nullptr) {
 			buffer.EndRendering();
 			const auto barrier       = MakeGdsDependency(descriptors.gds.buffer);
-			const auto shader_stages = ShaderPipelineStages(NativeShaderStage(program.stage));
+			const auto eff_stage =
+			    (mesh_fb_header != nullptr && program.stage == ShaderType::Mesh &&
+			     pipeline_bind_point == vk::PipelineBindPoint::eCompute)
+			        ? vk::ShaderStageFlagBits::eCompute
+			        : NativeShaderStage(program.stage);
+			const auto shader_stages = ShaderPipelineStages(eff_stage);
 			vk_buffer.pipelineBarrier(
 			    vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eTransfer |
 			        vk::PipelineStageFlagBits::eAllGraphics |
