@@ -313,7 +313,100 @@ bool IsUniformValueOp(IR::ValueOpcode op) {
 		case IR::ValueOpcode::LogicalAnd:
 		case IR::ValueOpcode::LogicalXor:
 		case IR::ValueOpcode::LogicalNot:
-		case IR::ValueOpcode::GetBufferResourceIndex: return true;
+		case IR::ValueOpcode::GetBufferResourceIndex:
+		case IR::ValueOpcode::ConvertF32F16:
+		case IR::ValueOpcode::ConvertF16F32:
+		case IR::ValueOpcode::ConvertS32F32:
+		case IR::ValueOpcode::ConvertU32F32:
+		case IR::ValueOpcode::ConvertF32S32:
+		case IR::ValueOpcode::ConvertF64S32:
+		case IR::ValueOpcode::ConvertF32F64:
+		case IR::ValueOpcode::ConvertF64F32:
+		case IR::ValueOpcode::ConvertF32U32:
+		case IR::ValueOpcode::ConvertF64U32:
+		case IR::ValueOpcode::PackHalf2x16:
+		case IR::ValueOpcode::PackSnorm2x16:
+		case IR::ValueOpcode::PackUnorm2x16:
+		case IR::ValueOpcode::PackFloat2x16Rtz:
+		case IR::ValueOpcode::FPAbs32:
+		case IR::ValueOpcode::FPNeg32:
+		case IR::ValueOpcode::FPSaturate32:
+		case IR::ValueOpcode::FPAdd32:
+		case IR::ValueOpcode::FPSub32:
+		case IR::ValueOpcode::FPMul32:
+		case IR::ValueOpcode::FPFma32:
+		case IR::ValueOpcode::FPMad32:
+		case IR::ValueOpcode::FPMin32:
+		case IR::ValueOpcode::FPMax32:
+		case IR::ValueOpcode::FPMinTri32:
+		case IR::ValueOpcode::FPMaxTri32:
+		case IR::ValueOpcode::FPMedTri32:
+		case IR::ValueOpcode::FPAdd64:
+		case IR::ValueOpcode::FPMul64:
+		case IR::ValueOpcode::FPFma64:
+		case IR::ValueOpcode::FPRecip64:
+		case IR::ValueOpcode::FPMin64:
+		case IR::ValueOpcode::FPMax64:
+		case IR::ValueOpcode::FPRecip32:
+		case IR::ValueOpcode::FPRecipIFlag32:
+		case IR::ValueOpcode::FPRecipSqrt32:
+		case IR::ValueOpcode::FPSqrt:
+		case IR::ValueOpcode::FPSin:
+		case IR::ValueOpcode::FPCos:
+		case IR::ValueOpcode::FPExp2:
+		case IR::ValueOpcode::FPLog2:
+		case IR::ValueOpcode::FPLdexp:
+		case IR::ValueOpcode::FPRoundEven32:
+		case IR::ValueOpcode::FPFloor32:
+		case IR::ValueOpcode::FPCeil32:
+		case IR::ValueOpcode::FPTrunc32:
+		case IR::ValueOpcode::FPFloor64:
+		case IR::ValueOpcode::FPCeil64:
+		case IR::ValueOpcode::FPTrunc64:
+		case IR::ValueOpcode::FPFract32:
+		case IR::ValueOpcode::FPFract64:
+		case IR::ValueOpcode::SMinTri32:
+		case IR::ValueOpcode::UMinTri32:
+		case IR::ValueOpcode::SMaxTri32:
+		case IR::ValueOpcode::UMaxTri32:
+		case IR::ValueOpcode::SMedTri32:
+		case IR::ValueOpcode::UMedTri32:
+		case IR::ValueOpcode::SLessThan64:
+		case IR::ValueOpcode::SLessThanEqual64:
+		case IR::ValueOpcode::ULessThanEqual64:
+		case IR::ValueOpcode::UGreaterThanEqual64:
+		case IR::ValueOpcode::ULessThan64:
+		case IR::ValueOpcode::IEqual64:
+		case IR::ValueOpcode::UGreaterThan64:
+		case IR::ValueOpcode::INotEqual64:
+		case IR::ValueOpcode::FPOrdEqual32:
+		case IR::ValueOpcode::FPUnordEqual32:
+		case IR::ValueOpcode::FPOrdNotEqual32:
+		case IR::ValueOpcode::FPUnordNotEqual32:
+		case IR::ValueOpcode::FPOrdLessThan32:
+		case IR::ValueOpcode::FPUnordLessThan32:
+		case IR::ValueOpcode::FPOrdGreaterThan32:
+		case IR::ValueOpcode::FPUnordGreaterThan32:
+		case IR::ValueOpcode::FPOrdLessThanEqual32:
+		case IR::ValueOpcode::FPUnordLessThanEqual32:
+		case IR::ValueOpcode::FPOrdGreaterThanEqual32:
+		case IR::ValueOpcode::FPUnordGreaterThanEqual32:
+		case IR::ValueOpcode::FPOrdEqual64:
+		case IR::ValueOpcode::FPOrdLessThanEqual64:
+		case IR::ValueOpcode::FPOrdGreaterThanEqual64:
+		case IR::ValueOpcode::FPOrdNotEqual64:
+		case IR::ValueOpcode::FPOrdLessThan64:
+		case IR::ValueOpcode::FPOrdGreaterThan64:
+		case IR::ValueOpcode::FPUnordEqual64:
+		case IR::ValueOpcode::FPUnordNotEqual64:
+		case IR::ValueOpcode::FPUnordLessThan64:
+		case IR::ValueOpcode::FPUnordGreaterThan64:
+		case IR::ValueOpcode::FPUnordLessThanEqual64:
+		case IR::ValueOpcode::FPUnordGreaterThanEqual64:
+		case IR::ValueOpcode::FPIsNan32:
+		case IR::ValueOpcode::FPIsNan64:
+		case IR::ValueOpcode::FPCmpClass32:
+		case IR::ValueOpcode::FPCmpClass16: return true;
 		default: return false;
 	}
 }
@@ -329,7 +422,18 @@ void EmitDirectInstruction(ValueEmitContext& ctx, const IR::Inst& inst) {
 			share = kind == IR::StageInputKind::WorkgroupId ||
 			        kind == IR::StageInputKind::NumWorkgroups;
 		}
-		if (!share && !ctx.state.program.dispatcher_fallback && IsUniformValueOp(op)) {
+		const bool is_ro_uniform_buf_load =
+		    (op == Op::LoadBufferU32 || op == Op::LoadBufferU32x2 ||
+		     op == Op::LoadBufferU32x3 || op == Op::LoadBufferU32x4 ||
+		     op == Op::LoadBufferU8 || op == Op::LoadBufferU16) &&
+		    ctx.Memory(inst).kind == IR::ResourceKind::Buffer && !ctx.Memory(inst).coherent &&
+		    !ctx.Memory(inst).planning_only &&
+		    ctx.Memory(inst).resource < ctx.state.program.info.buffers.size() &&
+		    !ctx.state.program.info.buffers[ctx.Memory(inst).resource].written &&
+		    !ctx.state.program.info.buffers[ctx.Memory(inst).resource].atomic &&
+		    (ctx.state.program.info.buffers[ctx.Memory(inst).resource].packed_stride & (1u << 20u)) == 0u;
+		if (!share && !ctx.state.program.dispatcher_fallback &&
+		    (IsUniformValueOp(op) || is_ro_uniform_buf_load)) {
 			bool all_uniform = true;
 			for (size_t i = 0; i < inst.NumArgs(); ++i) {
 				const auto* arg_inst = inst.Arg(i).Resolve().TryInstruction();
