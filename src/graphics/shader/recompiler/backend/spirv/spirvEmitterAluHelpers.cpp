@@ -123,7 +123,7 @@ uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, boo
 	                     EmitBitcastF32ToU32(state, rhs), max_value);
 }
 
-uint32_t EmitFPMedTri32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
+uint32_t EmitFPMedTri32Software(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
 	if (state.profile.relaxed_float) {
 		// The smallest pairwise maximum; a NaN source gives the minimum of the other two.
 		const auto ab = EmitMinMaxF32Value(state, a, b, true);

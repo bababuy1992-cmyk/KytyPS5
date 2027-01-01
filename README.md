@@ -55,6 +55,15 @@ native PC GPU pipelines.
 - **Tighter `BufferCache::DownloadBufferMemory` barriers & window** (`DownloadWindowSize` `512 KiB
   → 64 KiB`, exact `min..max` buffer barrier range, `eHost`-only `dstStageMask` for `eHostRead`)
   (Wave 4).
+- **Zero-overhead software mesh fallback (`mesh → compute + vkCmdDrawIndirect` + pass-through VS)**
+  for GPUs lacking `VK_EXT_mesh_shader` (Intel Iris Xe, GTX 10/16, Vega/RDNA1), with ring-buffered
+  device-local BDA arena, `Aligned 16` `vec4` transfers, workgroup-compacted alive primitives,
+  and raw-pass `CommandBuffer` bound-state invalidation (`ed235911`–`72bc4ade`; zero overhead on
+  native mesh GPUs or non-mesh draws).
+- **Hardware FP32 `ExecutionModeDenormFlushToZero` + exact divergent-barrier Wave32 lowering +
+  2-inst `FPMedTri32` + uniform FP/RO-load sharing** (`9dfe69e9`–latest): uses hardware
+  `DenormFlushToZero` when supported alongside `SignedZeroInfNanPreserve`, eliminates uniform FP
+  duplication across Wave64 halves, and trims integrated-GPU initial utility pools (`−512 MiB`).
 - **Persistent shader cache enabled by default** (`shader_cache_enabled = true`, `e3726f20`).
 - **GCC 16 Linux build fixes** (explicit `vk::` types, `Ngs2RackOptionUnion` constructor,
   `WIN32`-only static `libstdc++`/`libgcc`, `e3726f20`).
@@ -66,20 +75,20 @@ native PC GPU pipelines.
 - **OS / Compiler:** Fedora 45 (`Linux 7.2.11-300.fc45.x86_64`), GCC 16.2.1, Release build
 - **Methodology:** Upstream `d3e32515` (with minimal GCC 16 build fixes only) and `e3726f20` were
   benchmarked back-to-back in a shared A/B harness (1 warmup + median of 7 runs on GPU timestamps).
-  Values for `5383a9cc` are the median of 7 runs of `graphics_perf_bench`.
+  Values for `d2a45c23` and Wave 6 are medians of 7 runs of `graphics_perf_bench`.
 
-| Metric | Upstream (`d3e32515`) | Wave 1 (`e3726f20`) | Wave 2–3 (`5383a9cc`) | Wave 4 (latest) | vs. Upstream |
+| Metric | Upstream (`d3e32515`) | Wave 1 (`e3726f20`) | Wave 4 (`d2a45c23`) | Wave 6 (latest) | vs. Upstream |
 |---|---:|---:|---:|---:|---|
-| **`Wave64_VectorMath16_x4`** (words / insts) | 7162 / 1449 | 3491 / 706 | 2173 / 435 | **2173 / 435** | **−69.7% / −70.0%** |
-| **`Wave64_BdaScalar_x16`** (words / insts / `br`) | 2108 / 490 / 19 | 2160 / 482 / 20 | 1361 / 309 / 6 | **1361 / 309 / 6** | **−35.4% / −36.9% / −68.4%** |
-| **`Wave64_CrossHalfUniform`** (words / insts) | 1694 / 342 | 980 / 205 | 1005 / 210 | **1005 / 210** | **−40.7% / −38.6%** |
-| **Compile `VectorMath16_x4`** (µs) | 335 | 2353 | 781 | **776** | 3.0× faster than Wave 1 |
-| **Compile `BdaScalar_x16`** (µs) | 111 | 1516 | 275 | **261** | 5.8× faster than Wave 1 |
-| **Compile `CrossHalfUniform`** (µs) | 150 | 868 | 429 | **411** | 2.1× faster than Wave 1 |
-| **GPU `100× VectorMath16_x4`** (ms) | 2.688 | 2.348 | 1.868 | **1.798** | **1.49× faster (−33.1%)** |
-| **GPU `200× Independent_8buf`** (ms) | 0.468 | 0.133 | 0.187\* | **0.188\*** | **2.49× faster (−59.8%)** |
-| **GPU `200× PingPong_RAW_WAW`** (ms) | 0.523 | 0.478 | 0.333 | **0.320** | **1.63× faster (−38.8%)** |
-| **GPU `100× BdaScalar_x16`** (ms) | 1.378 | 0.496 | 0.311 | **0.286** | **4.82× faster (−79.2%)** |
+| **`Wave64_VectorMath16_x4`** (words / insts) | 7162 / 1449 | 3491 / 706 | 2173 / 435 | **1467 / 307** | **−79.5% / −78.8%** |
+| **`Wave64_BdaScalar_x16`** (words / insts / `br`) | 2108 / 490 / 19 | 2160 / 482 / 20 | 1361 / 309 / 6 | **1367 / 311 / 6** | **−35.2% / −36.5% / −68.4%** |
+| **`Wave64_CrossHalfUniform`** (words / insts) | 1694 / 342 | 980 / 205 | 1005 / 210 | **1011 / 212** | **−40.3% / −38.0%** |
+| **Compile `VectorMath16_x4`** (µs) | 335 | 2353 | 776 | **1175** | 2.0× faster than Wave 1 |
+| **Compile `BdaScalar_x16`** (µs) | 111 | 1516 | 261 | **451** | 3.4× faster than Wave 1 |
+| **Compile `CrossHalfUniform`** (µs) | 150 | 868 | 411 | **619** | 1.4× faster than Wave 1 |
+| **GPU `100× VectorMath16_x4`** (ms) | 2.688 | 2.348 | 1.798 | **1.829** | **1.47× faster (−32.0%)** |
+| **GPU `200× Independent_8buf`** (ms) | 0.468 | 0.133 | 0.188\* | **0.198\*** | **2.36× faster (−57.7%)** |
+| **GPU `200× PingPong_RAW_WAW`** (ms) | 0.523 | 0.478 | 0.320 | **0.321** | **1.63× faster (−38.6%)** |
+| **GPU `100× BdaScalar_x16`** (ms) | 1.378 | 0.496 | 0.286 | **0.262** | **5.26× faster (−81.0%)** |
 
 > \*In `graphics_perf_bench`, `200× Independent CS (8 bufs)` records `b1=40 b2=16` barriers (vs.
 > `b1=24` and `0.133 ms` in the standalone A/B harness for `e3726f20`).

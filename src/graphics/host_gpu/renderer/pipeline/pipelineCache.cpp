@@ -212,7 +212,7 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .r8g8_srgb_views        = graphics.r8g8_srgb_views,
 	        .relaxed_float          = Config::RelaxedShaderFloatEnabled(),
 	        .ray_query              = graphics.ray_query_enabled,
-	        .denorm_flush_to_zero_f32 = false,
+	        .denorm_flush_to_zero_f32 = graphics.denorm_flush_to_zero_f32_enabled,
 	        .optimize_spirv         = true,
 	        .mesh_fallback          = !graphics.mesh_shader_enabled};
 }

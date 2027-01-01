@@ -610,6 +610,11 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	device_features.shaderInt64 = VK_TRUE;
 	device_features.shaderFloat64 =
 	    supported2.features.shaderFloat64 && float_controls.shaderSignedZeroInfNanPreserveFloat64;
+	graphics.denorm_flush_to_zero_f32_enabled =
+	    float_controls.shaderDenormFlushToZeroFloat32 &&
+	    float_controls.shaderSignedZeroInfNanPreserveFloat32 &&
+	    float_controls.denormBehaviorIndependence ==
+	        vk::ShaderFloatControlsIndependence::eAll;
 
 	auto features13                = WindowContext::RequiredVulkan13Features();
 	features13.robustImageAccess   = supported13.robustImageAccess;

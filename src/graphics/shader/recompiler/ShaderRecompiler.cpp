@@ -26,7 +26,9 @@
 #include <fmt/format.h>
 #include <map>
 #include <span>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler {
 
@@ -639,14 +641,18 @@ bool IsComputeWaveSizeIndependent(const IR::Program& ir) {
 	if (ir.stage != ShaderType::Compute || ir.wave_size != 64u || ir.dispatcher_fallback) {
 		return false;
 	}
-	bool has_barrier = false;
-	bool has_exec_branch = false;
+	std::vector<const IR::Block*> barrier_blocks;
+	std::vector<const IR::Block*> exec_branches;
+	bool has_unstructured_exec = false;
 	for (const auto* block: ir.blocks) {
 		if (block->terminator.kind == CFG::TerminatorKind::ConditionalBranch) {
 			const auto* cond = block->Condition().Resolve().TryInstruction();
 			if (cond != nullptr && cond->GetOpcode() == IR::ValueOpcode::ConditionRef &&
 			    cond->Flags<CFG::BranchCondition>() != CFG::BranchCondition::ScalarInstruction) {
-				has_exec_branch = true;
+				exec_branches.push_back(block);
+				if (block->terminator.merge_block == nullptr) {
+					has_unstructured_exec = true;
+				}
 			}
 		}
 		for (const auto& inst: *block) {
@@ -679,7 +685,7 @@ bool IsComputeWaveSizeIndependent(const IR::Program& ir) {
 				case IR::ValueOpcode::SetVccHi:
 					return false;
 				case IR::ValueOpcode::Barrier:
-					has_barrier = true;
+					barrier_blocks.push_back(block);
 					break;
 				default:
 					break;
@@ -697,8 +703,40 @@ bool IsComputeWaveSizeIndependent(const IR::Program& ir) {
 			}
 		}
 	}
-	if (has_barrier && has_exec_branch) {
-		return false;
+	if (!barrier_blocks.empty() && !exec_branches.empty()) {
+		if (has_unstructured_exec) {
+			return false;
+		}
+		// Mark only blocks strictly inside a divergent EXEC selection/loop body (before merge).
+		std::unordered_set<const IR::Block*> divergent;
+		std::vector<const IR::Block*> stack;
+		for (const auto* br: exec_branches) {
+			const auto* merge = br->terminator.merge_block;
+			std::unordered_set<const IR::Block*> visited;
+			auto push = [&](const IR::Block* b) {
+				if (b != nullptr && b != merge && visited.insert(b).second) {
+					stack.push_back(b);
+					divergent.insert(b);
+				}
+			};
+			push(br->terminator.true_block);
+			push(br->terminator.false_block);
+			while (!stack.empty()) {
+				const auto* cur = stack.back();
+				stack.pop_back();
+				if (cur->terminator.kind == CFG::TerminatorKind::Return) {
+					return false;
+				}
+				for (const auto* succ: cur->ImmSuccessors()) {
+					push(succ);
+				}
+			}
+		}
+		for (const auto* bb: barrier_blocks) {
+			if (divergent.contains(bb)) {
+				return false;
+			}
+		}
 	}
 	for (const auto& buffer: ir.info.buffers) {
 		if ((buffer.packed_stride & (1u << 20u)) != 0u) {

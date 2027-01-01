@@ -897,9 +897,33 @@ void DefineModule(EmitterState& state) {
 	                             spv::MemoryModelGLSL450);
 	// GCN/RDNA arithmetic preserves 32-bit signed zero, infinity, and NaN. Declaring that
 	// contract prevents host compilers from treating synthesized IEEE values as finite.
+	uint8_t stage_float_mode = 0xc0u;
+	switch (state.program.stage) {
+		case ShaderType::Compute:
+			if (state.input_info.compute) stage_float_mode = state.input_info.compute->float_mode;
+			break;
+		case ShaderType::Pixel:
+			if (state.input_info.pixel) stage_float_mode = state.input_info.pixel->float_mode;
+			break;
+		case ShaderType::Vertex:
+		case ShaderType::Local:
+		case ShaderType::TessellationControl:
+		case ShaderType::TessellationEvaluation:
+		case ShaderType::Mesh:
+			if (state.input_info.vertex) stage_float_mode = state.input_info.vertex->float_mode;
+			break;
+		default: break;
+	}
+	const bool guest_ftz_f32 = (stage_float_mode & 0x30u) == 0u;
 	if (!state.profile.relaxed_float) {
 		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeSignedZeroInfNanPreserve,
 		                               32u);
+		if (state.profile.denorm_flush_to_zero_f32 && guest_ftz_f32 &&
+		    !(state.program.stage == ShaderType::Mesh && state.profile.mesh_fallback)) {
+			state.builder.RequireCapability(spv::CapabilityDenormFlushToZero);
+			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeDenormFlushToZero, 32u);
+			state.denorm_ftz_f32 = true;
+		}
 	}
 	if (state.program.info.float64) {
 		EXIT_NOT_IMPLEMENTED(state.program.stage == ShaderType::Compute &&

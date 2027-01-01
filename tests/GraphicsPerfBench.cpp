@@ -400,16 +400,21 @@ struct BenchVulkan {
 
 		vk::PhysicalDeviceProperties2 p2 {};
 		vk::PhysicalDeviceVulkan11Properties p11 {};
+		vk::PhysicalDeviceFloatControlsProperties fcp {};
 		vk::PhysicalDeviceSubgroupSizeControlProperties ssc {};
 		vk::PhysicalDeviceRobustness2PropertiesEXT rob2p {};
 		vk::PhysicalDevicePushDescriptorPropertiesKHR pdp {};
-		vk::StructureChain pchain {p2, p11, ssc, rob2p, pdp};
+		vk::StructureChain pchain {p2, p11, fcp, ssc, rob2p, pdp};
 		chosen.getProperties2(&pchain.get<vk::PhysicalDeviceProperties2>());
 		graphics.physical_device_properties = pchain.get<vk::PhysicalDeviceProperties2>().properties;
 		graphics.max_push_descriptors = pdp.maxPushDescriptors;
 		graphics.subgroup_size = pchain.get<vk::PhysicalDeviceVulkan11Properties>().subgroupSize;
 		graphics.min_subgroup_size = pchain.get<vk::PhysicalDeviceSubgroupSizeControlProperties>().minSubgroupSize;
 		graphics.max_subgroup_size = pchain.get<vk::PhysicalDeviceSubgroupSizeControlProperties>().maxSubgroupSize;
+		const auto& fc = pchain.get<vk::PhysicalDeviceFloatControlsProperties>();
+		graphics.denorm_flush_to_zero_f32_enabled = fc.shaderDenormFlushToZeroFloat32 &&
+		    fc.shaderSignedZeroInfNanPreserveFloat32 &&
+		    fc.denormBehaviorIndependence == vk::ShaderFloatControlsIndependence::eAll;
 		graphics.compute_subgroup_size_control_enabled =
 		    create_query.get<vk::PhysicalDeviceVulkan13Features>().subgroupSizeControl &&
 		    (pchain.get<vk::PhysicalDeviceSubgroupSizeControlProperties>().requiredSubgroupSizeStages &

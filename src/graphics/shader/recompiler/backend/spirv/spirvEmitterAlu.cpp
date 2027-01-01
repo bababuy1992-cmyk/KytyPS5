@@ -291,6 +291,32 @@ uint32_t EmitFPMaxTri32(EmitterState& state, uint32_t arg0, uint32_t arg1, uint3
 	return EmitFMinMax3(state, arg0, arg1, arg2, true);
 }
 
+uint32_t EmitFPMedTri32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const std::array<uint32_t, 3> args {ctx.Arg(inst, 0), ctx.Arg(inst, 1), ctx.Arg(inst, 2)};
+	std::array<float, 2> cvals {};
+	uint32_t             var_id = 0;
+	uint32_t             c_cnt  = 0;
+	for (uint32_t i = 0; i < 3; ++i) {
+		const auto v = inst.Arg(i).Resolve();
+		if (IsNonZeroF32Immediate(v) && c_cnt < 2u) {
+			cvals[c_cnt++] = v.F32Value();
+		} else {
+			var_id = args[i];
+		}
+	}
+	if (c_cnt == 2u && var_id != 0u) {
+		const float lo_f = std::min(cvals[0], cvals[1]);
+		const float hi_f = std::max(cvals[0], cvals[1]);
+		const auto  lo   = ConstantF32(ctx.state, std::bit_cast<uint32_t>(lo_f));
+		const auto  hi   = ConstantF32(ctx.state, std::bit_cast<uint32_t>(hi_f));
+		// NMin(NMax(x, lo), hi) matches RDNA2 v_med3_f32 bit-for-bit when lo,hi are non-zero finite:
+		// finite x clamps to [lo, hi], and NaN yields NMin(lo, hi) = lo = MIN3(NaN, lo, hi).
+		const auto clamped_lo = EmitExt(ctx.state, TypeF32(ctx.state), GLSLstd450NMax, {var_id, lo});
+		return EmitExt(ctx.state, TypeF32(ctx.state), GLSLstd450NMin, {clamped_lo, hi});
+	}
+	return EmitFPMedTri32Software(ctx.state, args[0], args[1], args[2]);
+}
+
 uint32_t EmitFPRecip32(EmitterState& state, uint32_t arg0) {
 	const auto source = EmitFlushF32DenormToSignedZero(state, arg0);
 	return Binary(state, spv::OpFDiv, TypeF32(state), ConstantF32(state, 0x3f800000u), source);
