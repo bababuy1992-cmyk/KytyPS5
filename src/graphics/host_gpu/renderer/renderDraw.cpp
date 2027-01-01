@@ -1575,6 +1575,15 @@ void RenderExecutor::ExecuteMeshFallbackDraw(
 		vk_buffer.pushConstants(cs_view.pipeline_layout, cs_view.push_stages, 0,
 		                        static_cast<uint32_t>(draw_data.size_bytes()), draw_data.data());
 	}
+	const auto& dev_limits = graphics.GetPhysicalDeviceProperties().limits;
+	if (mesh_groups > dev_limits.maxComputeWorkGroupCount[0] ||
+	    instances > dev_limits.maxComputeWorkGroupCount[1]) {
+		return;
+	}
+	bool emitted_pre_barrier = false;
+	buffer.RecordComputeDispatch({}, {}, false, vk::PipelineStageFlagBits::eComputeShader,
+	                             true, emitted_pre_barrier);
+	(void)emitted_pre_barrier;
 	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, cs_view.pipeline);
 	vk_buffer.dispatch(mesh_groups, instances, 1);
 

@@ -115,6 +115,13 @@ void EmitPhysicalStore(EmitterState& state, uint32_t base_addr, uint64_t byte_of
 	state.builder.AddFunction(spv::OpStore, ptr, value, spv::MemoryAccessAlignedMask, align);
 }
 
+void EmitWorkgroupBarrier(EmitterState& state) {
+	constexpr auto sem = spv::MemorySemanticsAcquireReleaseMask |
+	                     spv::MemorySemanticsWorkgroupMemoryMask;
+	state.builder.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeWorkgroup),
+	                          ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, sem));
+}
+
 void EmitMeshFallbackEntryPoint(EmitterState& state) {
 	const auto& mesh = state.input_info.vertex->mesh;
 	const auto  off  = ComputeFallbackOffsets(state.outputs, mesh.max_vertices,
@@ -132,6 +139,7 @@ void EmitMeshFallbackEntryPoint(EmitterState& state) {
 		state.builder.AddFunction(spv::OpStore, state.mesh_fb_global_base, ConstantU32(state, 0));
 	});
 	EmitBarrier(state);
+	EmitWorkgroupBarrier(state);
 
 	const auto raw_verts = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
 	                                TypeU32(state), ConstantU32(state, 0));
@@ -253,7 +261,7 @@ void EmitMeshFallbackEntryPoint(EmitterState& state) {
 	}
 	// Compact alive primitives: ONE device atomic per non-empty meshlet (zero wasted VS threads!).
 	state.lane_half = 0;
-	EmitBarrier(state);
+	EmitWorkgroupBarrier(state);
 	const auto alive_count = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, TypeU32(state), alive_count, state.mesh_fb_alive_count);
 	const auto has_alive =
@@ -276,7 +284,7 @@ void EmitMeshFallbackEntryPoint(EmitterState& state) {
 		                          ConstantU32(state, spv::MemorySemanticsMaskNone), add_verts);
 		state.builder.AddFunction(spv::OpStore, state.mesh_fb_global_base, base_vtx);
 	});
-	EmitBarrier(state);
+	EmitWorkgroupBarrier(state);
 	const auto global_vtx_base = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, TypeU32(state), global_vtx_base, state.mesh_fb_global_base);
 	const auto global_prim_base = Binary(state, spv::OpUDiv, TypeU32(state), global_vtx_base,
