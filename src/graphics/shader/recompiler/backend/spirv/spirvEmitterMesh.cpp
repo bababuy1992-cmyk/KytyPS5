@@ -116,7 +116,7 @@ void EmitPhysicalStore(EmitterState& state, uint32_t base_addr, uint64_t byte_of
 }
 
 void EmitWorkgroupBarrier(EmitterState& state) {
-	constexpr auto sem = spv::MemorySemanticsAcquireReleaseMask |
+	const auto sem = spv::MemorySemanticsAcquireReleaseMask |
 	                     spv::MemorySemanticsWorkgroupMemoryMask;
 	state.builder.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeWorkgroup),
 	                          ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, sem));
