@@ -2106,4 +2106,138 @@ void EmitScalarBdaBurst(ValueEmitContext& ctx, std::span<const IR::Inst* const> 
 	}
 }
 
+
+void EmitReadConstBufferBurst(ValueEmitContext& ctx, std::span<const IR::Inst* const> insts) {
+	if (insts.empty()) return;
+	if (insts.size() == 1u) {
+		EmitReadConstBuffer(ctx, *insts[0]);
+		return;
+	}
+	auto& state = ctx.state;
+	auto  mem0  = ctx.Memory(*insts[0]);
+	if (mem0.planning_only || mem0.kind == IR::ResourceKind::IndirectBuffer) {
+		for (const auto* inst: insts) EmitReadConstBuffer(ctx, *inst);
+		return;
+	}
+	mem0.kind        = IR::ResourceKind::ScalarBuffer;
+	const auto off0  = insts[0]->Arg(1).Resolve();
+	const auto count = static_cast<uint32_t>(insts.size());
+	auto first_idx = off0.IsImmediate()
+	                     ? ConstantU32(state, (off0.U32() >> 2u) + (mem0.offset >> 2u))
+	                     : Binary(state, spv::OpShiftRightLogical, TypeU32(state),
+	                              ctx.Arg(*insts[0], 1), ConstantU32(state, 2));
+	if (!off0.IsImmediate() && mem0.offset >= 4u) {
+		first_idx = Binary(state, spv::OpIAdd, TypeU32(state), first_idx,
+		                   ConstantU32(state, mem0.offset >> 2u));
+	}
+	const auto access = PrepareMemoryResourceAccess(state, mem0);
+	auto base_elem = Binary(
+	    state, spv::OpIAdd, TypeU32(state), first_idx,
+	    Binary(state, spv::OpShiftRightLogical, TypeU32(state), access.byte_offset, ConstantU32(state, 2)));
+
+	constexpr uint32_t last_element = UINT32_MAX >> 2u;
+	const bool may_overflow =
+	    !off0.IsImmediate() || (off0.U32() >> 2u) + (mem0.offset >> 2u) + count > last_element - 63u;
+	if (state.profile.robust_buffer_access) {
+		for (uint32_t i = 0; i < count; ++i) {
+			auto elem_i = i == 0u ? base_elem
+			                      : Binary(state, spv::OpIAdd, TypeU32(state), base_elem,
+			                               ConstantU32(state, i));
+			if (may_overflow) {
+				elem_i = EmitGlsl<GLSLstd450UMin, IR::Type::U32>(
+				    state, elem_i, ConstantU32(state, last_element));
+			}
+			ctx.Define(*insts[i], EmitNative<spv::OpLoad, IR::Type::U32>(
+			                          state, EmitMemoryElementPointer(state, access, elem_i)));
+		}
+		return;
+	}
+
+	const auto last_elem = Binary(state, spv::OpIAdd, TypeU32(state), base_elem,
+	                              ConstantU32(state, count - 1u));
+	const auto no_wrap =
+	    Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), last_elem, base_elem);
+	const auto all_in_bounds = AndCondition(
+	    state, no_wrap, EmitMemoryElementInBounds(state, access, last_elem));
+
+	const auto fast_label  = state.builder.AllocateId();
+	const auto slow_label  = state.builder.AllocateId();
+	const auto merge_label = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpSelectionMerge, merge_label, spv::SelectionControlMaskNone);
+	state.builder.AddFunction(spv::OpBranchConditional, all_in_bounds, fast_label, slow_label);
+
+	EmitLabel(state, fast_label);
+	std::vector<uint32_t> fast_vals(count);
+	for (uint32_t i = 0; i < count; ++i) {
+		const auto elem_i = i == 0u ? base_elem
+		                            : Binary(state, spv::OpIAdd, TypeU32(state), base_elem,
+		                                     ConstantU32(state, i));
+		fast_vals[i] = EmitNative<spv::OpLoad, IR::Type::U32>(
+		    state, EmitMemoryElementPointer(state, access, elem_i));
+	}
+	const auto fast_exit = state.current_label;
+	state.builder.AddFunction(spv::OpBranch, merge_label);
+
+	EmitLabel(state, slow_label);
+	const auto elem_ptr_type = TypePointer(state, spv::StorageClassFunction, TypeU32(state));
+	const auto arr_var       = state.bda_burst_scratch_var;
+	const auto loop_hdr      = state.builder.AllocateId();
+	const auto loop_body     = state.builder.AllocateId();
+	const auto loop_cont     = state.builder.AllocateId();
+	const auto loop_merge    = state.builder.AllocateId();
+	const auto pre_loop      = state.current_label;
+	state.builder.AddFunction(spv::OpBranch, loop_hdr);
+
+	EmitLabel(state, loop_hdr);
+	const auto idx_phi  = state.builder.AllocateId();
+	const auto idx_next = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpPhi, TypeU32(state), idx_phi,
+	                          ConstantU32(state, 0), pre_loop, idx_next, loop_cont);
+	const auto lcond = Binary(state, spv::OpULessThan, TypeBool(state), idx_phi,
+	                          ConstantU32(state, count));
+	state.builder.AddFunction(spv::OpLoopMerge, loop_merge, loop_cont, spv::LoopControlMaskNone);
+	state.builder.AddFunction(spv::OpBranchConditional, lcond, loop_body, loop_merge);
+
+	EmitLabel(state, loop_body);
+	auto elem_i = Binary(state, spv::OpIAdd, TypeU32(state), base_elem, idx_phi);
+	if (may_overflow) {
+		elem_i = EmitGlsl<GLSLstd450UMin, IR::Type::U32>(state, elem_i,
+		                                                  ConstantU32(state, last_element));
+	}
+	const auto loaded = EmitValueOrZeroIfCondition(
+	    state, EmitMemoryElementInBounds(state, access, elem_i), [&]() {
+		    return EmitNative<spv::OpLoad, IR::Type::U32>(
+		        state, EmitMemoryElementPointer(state, access, elem_i));
+	    });
+	const auto dst_ptr = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpAccessChain, elem_ptr_type, dst_ptr, arr_var, idx_phi);
+	state.builder.AddFunction(spv::OpStore, dst_ptr, loaded);
+	state.builder.AddFunction(spv::OpBranch, loop_cont);
+
+	EmitLabel(state, loop_cont);
+	state.builder.AddFunction(spv::OpIAdd, TypeU32(state), idx_next, idx_phi, ConstantU32(state, 1));
+	state.builder.AddFunction(spv::OpBranch, loop_hdr);
+
+	EmitLabel(state, loop_merge);
+	std::vector<uint32_t> slow_vals(count);
+	for (uint32_t i = 0; i < count; ++i) {
+		const auto p_i = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain, elem_ptr_type, p_i, arr_var,
+		                          ConstantU32(state, i));
+		const auto v_i = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeU32(state), v_i, p_i);
+		slow_vals[i] = v_i;
+	}
+	const auto slow_exit = state.current_label;
+	state.builder.AddFunction(spv::OpBranch, merge_label);
+
+	EmitLabel(state, merge_label);
+	for (uint32_t i = 0; i < count; ++i) {
+		const auto merged = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpPhi, TypeU32(state), merged,
+		                          fast_vals[i], fast_exit, slow_vals[i], slow_exit);
+		ctx.Define(*insts[i], merged);
+	}
+}
+
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter

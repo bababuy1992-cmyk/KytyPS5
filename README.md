@@ -68,6 +68,14 @@ native PC GPU pipelines.
 - **GCC 16 Linux build fixes** (explicit `vk::` types, `Ngs2RackOptionUnion` constructor,
   `WIN32`-only static `libstdc++`/`libgcc`, `e3726f20`).
 
+- **Contiguous `ReadConstBuffer` burst coalescing & compact `OpLoopMerge` slow-path**
+  (`EmitReadConstBufferBurst`, Wave 7): coalesces consecutive `s_buffer_load_dwordx2..x16` loads
+  into 1 `PrepareMemoryResourceAccess` + 1 bounds branch (verified `S_BUFFER_LOAD_DWORDX16`:
+  branches `18 → 4`, `words=1143`, GPU result `PASS`).
+- **IR `Select` & `BitCast` round-trip folding** (`ConstantPropagation.cpp`, Wave 7): collapses
+  `Select(LogicalNot(c), a, b)`, nested same-predicate chains (`Select(c, a, Select(c, b, d))`),
+  and single-use `BitCast` ping-pong across `SelectU32`/`SelectF32`.
+
 ### Benchmark Results
 
 - **Test hardware:** Intel Core i5-1235U, **Intel(R) Iris(R) Xe Graphics (ADL GT2)**
@@ -119,6 +127,8 @@ counts also dropped sharply:
 | **Dynamic `4 KiB` CPU→GPU upload churn** (`100×`) | **PASS** | `1.197 ms` total (`0.012 ms/iter`) |
 | **GPU→CPU `ReadMemory` stalls** (`50×`) | **PASS** | `9.307 ms → 9.114 ms` (`0.182 ms/stall`, submit+fence-bound on Iris Xe) |
 | **Heavy compute (`20× HeavyMath_128x`)** | **PASS** | `128 WGs × 64 threads × 128 iters`: `0.240 ms` GPU |
+| **`S_BUFFER_LOAD_DWORDX16` burst (`ReadConstBufferBurst`)** | **PASS** (`3800 == 3800`) | Compact `OpLoopMerge` slow-path `words=1143`, branches **`18 → 4`** |
+| **Nested `Select` / `BitCast` chain collapse** | **PASS** (`valid=1`) | `v_cndmask_b32` chain collapsed to `words=425`, `selects=2`, `bitcasts=1` |
 
 ### Verification
 

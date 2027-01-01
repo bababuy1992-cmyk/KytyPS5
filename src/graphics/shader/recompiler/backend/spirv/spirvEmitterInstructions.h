@@ -254,6 +254,7 @@ inline constexpr auto EmitGetSamplerResource = EmitGetSrtResource;
 inline constexpr auto EmitMakeImageAddress   = EmitGetSrtResource;
 void                  EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst);
 void EmitScalarBdaBurst(ValueEmitContext& ctx, std::span<const IR::Inst* const> insts);
+void EmitReadConstBufferBurst(ValueEmitContext& ctx, std::span<const IR::Inst* const> insts);
 void                  EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitAtomic32(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitBufferAtomic64(ValueEmitContext& ctx, const IR::Inst& inst);

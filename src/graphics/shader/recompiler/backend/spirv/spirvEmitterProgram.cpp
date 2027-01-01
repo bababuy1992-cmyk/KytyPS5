@@ -552,6 +552,48 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& 
 				}
 			}
 		}
+		if (!ctx.state.program.dispatcher_fallback &&
+		    inst.GetOpcode() == IR::ValueOpcode::ReadConstBuffer) {
+			const auto& m0 = ctx.Memory(inst);
+			if (!m0.planning_only && m0.kind != IR::ResourceKind::IndirectBuffer) {
+				const auto off0 = inst.Arg(1).Resolve();
+				burst.clear();
+				burst.push_back(&inst);
+				auto next = std::next(it);
+				while (next != block->end() && burst.size() < 16u &&
+				       next->GetOpcode() == IR::ValueOpcode::ReadConstBuffer) {
+					const auto& mn = ctx.Memory(*next);
+					if (mn.planning_only || mn.kind == IR::ResourceKind::IndirectBuffer ||
+					    mn.resource != m0.resource ||
+					    next->Arg(0).Resolve() != inst.Arg(0).Resolve()) {
+						break;
+					}
+					const auto offn = next->Arg(1).Resolve();
+					const uint32_t step_words = static_cast<uint32_t>(burst.size());
+					if (off0.IsImmediate() && offn.IsImmediate()) {
+						if (((offn.U32() >> 2u) + (mn.offset >> 2u)) !=
+						    ((off0.U32() >> 2u) + (m0.offset >> 2u) + step_words)) {
+							break;
+						}
+					} else if (offn != off0 || (mn.offset >> 2u) != (m0.offset >> 2u) + step_words) {
+						break;
+					}
+					burst.push_back(&*next);
+					++next;
+				}
+				if (burst.size() >= 2u) {
+					ctx.state.lane_half = 0;
+					EmitReadConstBufferBurst(ctx, burst);
+					if (ctx.other_half != nullptr) {
+						for (const auto* b: burst) {
+							ctx.other_half->Define(*b, ctx.Result(*b));
+						}
+					}
+					it = next;
+					continue;
+				}
+			}
+		}
 		for (uint32_t half = 0; half < ctx.state.lane_count; half++) {
 			auto& lane          = half == 0 ? ctx : *ctx.other_half;
 			ctx.state.lane_half = half;
@@ -934,47 +976,71 @@ void EmitProgram(EmitterState& state) {
 	                          state.mesh_guest_func != 0 ? state.mesh_guest_func : state.main_func,
 	                          spv::FunctionControlMaskNone, TypeFunction(state));
 	EmitLabel(state, state.entry_label);
-	if (state.program.info.uses_dma) {
-		uint32_t max_bda_burst = 0;
+	{
+		uint32_t max_burst = 0;
 		for (const auto* block: program.blocks) {
 			for (auto it = block->begin(); it != block->end();) {
-				if (it->GetOpcode() != IR::ValueOpcode::LoadAddressU32) {
-					++it;
-					continue;
-				}
-				const auto& m0 = ctx.Memory(*it);
-				if (m0.kind != IR::ResourceKind::ScalarAddress || m0.planning_only || m0.coherent) {
-					++it;
-					continue;
-				}
-				uint32_t len = 1u;
-				auto next = std::next(it);
-				while (next != block->end() && len < 16u &&
-				       next->GetOpcode() == IR::ValueOpcode::LoadAddressU32) {
-					const auto& mn = ctx.Memory(*next);
-					if (mn.kind != IR::ResourceKind::ScalarAddress || mn.planning_only ||
-					    mn.coherent || mn.address_is_full != m0.address_is_full ||
-					    (mn.offset & ~3u) != ((m0.offset & ~3u) + len * 4u) ||
-					    next->Arg(0).Resolve() != it->Arg(0).Resolve() ||
-					    next->Arg(1).Resolve() != it->Arg(1).Resolve() ||
-					    next->Arg(2).Resolve() != it->Arg(2).Resolve() ||
-					    next->Arg(3).Resolve() != it->Arg(3).Resolve()) {
-						break;
+				const auto op = it->GetOpcode();
+				if (state.program.info.uses_dma && op == IR::ValueOpcode::LoadAddressU32) {
+					const auto& m0 = ctx.Memory(*it);
+					if (m0.kind != IR::ResourceKind::ScalarAddress || m0.planning_only || m0.coherent) {
+						++it; continue;
 					}
-					++len;
-					++next;
+					uint32_t len = 1u;
+					auto next = std::next(it);
+					while (next != block->end() && len < 16u &&
+					       next->GetOpcode() == IR::ValueOpcode::LoadAddressU32) {
+						const auto& mn = ctx.Memory(*next);
+						if (mn.kind != IR::ResourceKind::ScalarAddress || mn.planning_only ||
+						    mn.coherent || mn.address_is_full != m0.address_is_full ||
+						    (mn.offset & ~3u) != ((m0.offset & ~3u) + len * 4u) ||
+						    next->Arg(0).Resolve() != it->Arg(0).Resolve() ||
+						    next->Arg(1).Resolve() != it->Arg(1).Resolve() ||
+						    next->Arg(2).Resolve() != it->Arg(2).Resolve() ||
+						    next->Arg(3).Resolve() != it->Arg(3).Resolve()) {
+							break;
+						}
+						++len; ++next;
+					}
+					if (len >= 2u && len > max_burst) max_burst = len;
+					it = next;
+				} else if (!state.profile.robust_buffer_access && op == IR::ValueOpcode::ReadConstBuffer) {
+					const auto& m0 = ctx.Memory(*it);
+					if (m0.planning_only || m0.kind == IR::ResourceKind::IndirectBuffer) {
+						++it; continue;
+					}
+					const auto off0 = it->Arg(1).Resolve();
+					uint32_t len = 1u;
+					auto next = std::next(it);
+					while (next != block->end() && len < 16u &&
+					       next->GetOpcode() == IR::ValueOpcode::ReadConstBuffer) {
+						const auto& mn = ctx.Memory(*next);
+						if (mn.planning_only || mn.kind == IR::ResourceKind::IndirectBuffer ||
+						    mn.resource != m0.resource ||
+						    next->Arg(0).Resolve() != it->Arg(0).Resolve()) {
+							break;
+						}
+						const auto offn = next->Arg(1).Resolve();
+						if (off0.IsImmediate() && offn.IsImmediate()) {
+							if (((offn.U32() >> 2u) + (mn.offset >> 2u)) !=
+							    ((off0.U32() >> 2u) + (m0.offset >> 2u) + len)) break;
+						} else if (offn != off0 || (mn.offset >> 2u) != (m0.offset >> 2u) + len) {
+							break;
+						}
+						++len; ++next;
+					}
+					if (len >= 2u && len > max_burst) max_burst = len;
+					it = next;
+				} else {
+					++it;
 				}
-				if (len >= 2u && len > max_bda_burst) {
-					max_bda_burst = len;
-				}
-				it = next;
 			}
 		}
-		if (max_bda_burst >= 2u) {
+		if (max_burst >= 2u) {
 			state.bda_burst_scratch_var = state.builder.AllocateId();
 			state.builder.AddFunction(
 			    spv::OpVariable,
-			    TypeU32ArrayPointer(state, spv::StorageClassFunction, max_bda_burst),
+			    TypeU32ArrayPointer(state, spv::StorageClassFunction, max_burst),
 			    state.bda_burst_scratch_var, spv::StorageClassFunction);
 		}
 	}

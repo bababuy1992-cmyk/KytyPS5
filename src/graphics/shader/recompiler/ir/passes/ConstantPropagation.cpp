@@ -142,18 +142,43 @@ bool IsComplementPair(const Inst& inst, ValueOpcode negation) {
 }
 
 bool FoldSelect(Inst& inst) {
-	const auto condition   = Arg(inst, 0);
-	const auto true_value  = Arg(inst, 1);
-	const auto false_value = Arg(inst, 2);
-	if (IsImmediate(condition, Type::U1)) {
-		Replace(inst, condition.U1() ? true_value : false_value);
-		return true;
+	bool changed = false;
+	const auto op = inst.GetOpcode();
+	for (int step = 0; step < 32; ++step) {
+		const auto condition   = Arg(inst, 0);
+		const auto true_value  = Arg(inst, 1);
+		const auto false_value = Arg(inst, 2);
+		if (IsImmediate(condition, Type::U1)) {
+			Replace(inst, condition.U1() ? true_value : false_value);
+			return true;
+		}
+		if (true_value == false_value) {
+			Replace(inst, true_value);
+			return true;
+		}
+		if (const auto* cond_inst = condition.TryInstruction();
+		    cond_inst != nullptr && cond_inst->GetOpcode() == ValueOpcode::LogicalNot) {
+			inst.SetArg(0, Arg(*cond_inst, 0));
+			inst.SetArg(1, false_value);
+			inst.SetArg(2, true_value);
+			changed = true;
+			continue;
+		}
+		if (const auto* t_inst = true_value.TryInstruction();
+		    t_inst != nullptr && t_inst->GetOpcode() == op && Arg(*t_inst, 0) == condition) {
+			inst.SetArg(1, Arg(*t_inst, 1));
+			changed = true;
+			continue;
+		}
+		if (const auto* f_inst = false_value.TryInstruction();
+		    f_inst != nullptr && f_inst->GetOpcode() == op && Arg(*f_inst, 0) == condition) {
+			inst.SetArg(2, Arg(*f_inst, 2));
+			changed = true;
+			continue;
+		}
+		break;
 	}
-	if (true_value == false_value) {
-		Replace(inst, true_value);
-		return true;
-	}
-	return false;
+	return changed;
 }
 
 bool FoldPhi(Inst& inst) {
@@ -371,8 +396,44 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 		}
 		case ValueOpcode::BitCastU16F16: FoldBitCast(inst, ValueOpcode::BitCastF16U16); return;
 		case ValueOpcode::BitCastF16U16: FoldBitCast(inst, ValueOpcode::BitCastU16F16); return;
-		case ValueOpcode::BitCastU32F32: FoldBitCast(inst, ValueOpcode::BitCastF32U32); return;
-		case ValueOpcode::BitCastF32U32: FoldBitCast(inst, ValueOpcode::BitCastU32F32); return;
+		case ValueOpcode::BitCastU32F32:
+			if (!FoldBitCast(inst, ValueOpcode::BitCastF32U32)) {
+				if (auto* sel = Arg(inst, 0).TryInstruction();
+				    sel != nullptr && sel->GetOpcode() == ValueOpcode::SelectF32 && HasOneUse(*sel)) {
+					const auto a1 = Arg(*sel, 1), a2 = Arg(*sel, 2);
+					auto is_f2u = [](Value v) {
+						const auto* p = v.TryInstruction();
+						return IsImmediate(v, Type::F32) || (p && p->GetOpcode() == ValueOpcode::BitCastF32U32);
+					};
+					if (is_f2u(a1) && is_f2u(a2)) {
+						auto b1 = worklist.Prepend(block, instruction, ValueOpcode::BitCastU32F32, {a1});
+						auto b2 = worklist.Prepend(block, instruction, ValueOpcode::BitCastU32F32, {a2});
+						auto ns = worklist.Prepend(block, instruction, ValueOpcode::SelectU32,
+						                           {Arg(*sel, 0), Value(&*b1), Value(&*b2)});
+						Replace(inst, Value(&*ns));
+					}
+				}
+			}
+			return;
+		case ValueOpcode::BitCastF32U32:
+			if (!FoldBitCast(inst, ValueOpcode::BitCastU32F32)) {
+				if (auto* sel = Arg(inst, 0).TryInstruction();
+				    sel != nullptr && sel->GetOpcode() == ValueOpcode::SelectU32 && HasOneUse(*sel)) {
+					const auto a1 = Arg(*sel, 1), a2 = Arg(*sel, 2);
+					auto is_u2f = [](Value v) {
+						const auto* p = v.TryInstruction();
+						return IsImmediate(v, Type::U32) || (p && p->GetOpcode() == ValueOpcode::BitCastU32F32);
+					};
+					if (is_u2f(a1) && is_u2f(a2)) {
+						auto b1 = worklist.Prepend(block, instruction, ValueOpcode::BitCastF32U32, {a1});
+						auto b2 = worklist.Prepend(block, instruction, ValueOpcode::BitCastF32U32, {a2});
+						auto ns = worklist.Prepend(block, instruction, ValueOpcode::SelectF32,
+						                           {Arg(*sel, 0), Value(&*b1), Value(&*b2)});
+						Replace(inst, Value(&*ns));
+					}
+				}
+			}
+			return;
 		case ValueOpcode::ConvertU16U32: {
 			const auto value = Arg(inst, 0);
 			if (IsImmediate(value, Type::U32)) {
