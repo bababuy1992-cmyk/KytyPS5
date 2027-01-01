@@ -1504,10 +1504,11 @@ void RenderExecutor::ExecuteMeshFallbackDraw(
 	if (total_groups == 0 || mod.mesh_fb_group_dwords == 0 || mod.mesh_fb_max_prims == 0) {
 		return;
 	}
-	const uint64_t needed_bytes = total_groups * uint64_t {mod.mesh_fb_group_dwords} * 4ull;
-	auto&          graphics     = m_context.GetGraphics();
-	auto&          sched        = m_context.GetCommandScheduler();
-	const uint64_t aligned_bytes = Common::AlignUp(needed_bytes, 256ull);
+	const uint64_t indirect_bytes = Common::AlignUp(16ull + total_groups * uint64_t {mod.mesh_fb_max_prims} * 4ull, 256ull);
+	const uint64_t data_bytes     = Common::AlignUp(total_groups * uint64_t {mod.mesh_fb_group_dwords} * 4ull, 256ull);
+	const uint64_t aligned_bytes  = indirect_bytes + data_bytes;
+	auto&          graphics       = m_context.GetGraphics();
+	auto&          sched          = m_context.GetCommandScheduler();
 	if (m_mesh_fb_data_buffer == nullptr || m_mesh_fb_data_buffer->Size() < aligned_bytes) {
 		if (m_mesh_fb_data_buffer != nullptr) {
 			sched.DeferOperation(
@@ -1517,7 +1518,9 @@ void RenderExecutor::ExecuteMeshFallbackDraw(
 		m_mesh_fb_data_buffer = std::make_unique<Buffer>(
 		    graphics, sched, MemoryUsage::DeviceLocal, 0,
 		    vk::BufferUsageFlagBits::eStorageBuffer |
-		        vk::BufferUsageFlagBits::eShaderDeviceAddress,
+		        vk::BufferUsageFlagBits::eShaderDeviceAddress |
+		        vk::BufferUsageFlagBits::eIndirectBuffer |
+		        vk::BufferUsageFlagBits::eTransferDst,
 		    alloc_size);
 		m_mesh_fb_cursor = 0;
 	}
@@ -1526,10 +1529,11 @@ void RenderExecutor::ExecuteMeshFallbackDraw(
 		m_mesh_fb_cursor = 0;
 		needs_war = true;
 	}
-	const uint64_t slice_offset = m_mesh_fb_cursor;
+	const uint64_t slice_offset  = m_mesh_fb_cursor;
 	m_mesh_fb_cursor += aligned_bytes;
-	const std::array<uint64_t, 2> header {
-	    m_mesh_fb_data_buffer->BufferDeviceAddress() + slice_offset, 0ull};
+	const uint64_t indirect_addr = m_mesh_fb_data_buffer->BufferDeviceAddress() + slice_offset;
+	const uint64_t data_addr     = indirect_addr + indirect_bytes;
+	const std::array<uint64_t, 2> header {data_addr, indirect_addr};
 	auto& stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
 	const auto hdr_offset = stream.Copy(header.data(), sizeof(header), 16);
 	const vk::DescriptorBufferInfo hdr_info {stream.Handle(), hdr_offset, sizeof(header)};
@@ -1537,7 +1541,26 @@ void RenderExecutor::ExecuteMeshFallbackDraw(
 	auto vk_buffer = buffer.Handle();
 	buffer.EndRendering();
 
-	// 1. Run lowered mesh shader as compute, writing vertex/primitive records to BDA arena slice.
+	// Reset 16-byte VkDrawIndirectCommand inline (no CPU stall, no staging buffer).
+	if (needs_war) {
+		const vk::MemoryBarrier war_barrier {
+		    .srcAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eIndirectCommandRead,
+		    .dstAccessMask = vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eShaderWrite};
+		vk_buffer.pipelineBarrier(
+		    vk::PipelineStageFlagBits::eVertexShader | vk::PipelineStageFlagBits::eDrawIndirect,
+		    vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eComputeShader, {}, 1,
+		    &war_barrier, 0, nullptr, 0, nullptr);
+	}
+	const vk::DrawIndirectCommand init_cmd {0u, 1u, 0u, 0u};
+	vk_buffer.updateBuffer(m_mesh_fb_data_buffer->Handle(), slice_offset, sizeof(init_cmd), &init_cmd);
+	const vk::MemoryBarrier reset_barrier {
+	    .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+	    .dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite};
+	vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                          vk::PipelineStageFlagBits::eComputeShader, {}, 1, &reset_barrier, 0,
+	                          nullptr, 0, nullptr);
+
+	// 1. Run lowered mesh shader as compute, writing vertices + compacted alive-primitive list.
 	PipelineCache::Pipeline cs_view {};
 	cs_view.pipeline_layout       = pipeline.mesh_fb_cs_layout;
 	cs_view.pipeline              = pipeline.mesh_fb_cs_pipeline;
@@ -1552,27 +1575,19 @@ void RenderExecutor::ExecuteMeshFallbackDraw(
 		vk_buffer.pushConstants(cs_view.pipeline_layout, cs_view.push_stages, 0,
 		                        static_cast<uint32_t>(draw_data.size_bytes()), draw_data.data());
 	}
-	// Emit WAR barrier only when the ring arena wraps around, letting adjacent mesh draws overlap.
-	if (needs_war) {
-		const vk::MemoryBarrier war_barrier {
-		    .srcAccessMask = vk::AccessFlagBits::eShaderRead,
-		    .dstAccessMask = vk::AccessFlagBits::eShaderWrite};
-		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eVertexShader,
-		                          vk::PipelineStageFlagBits::eComputeShader, {}, 1, &war_barrier, 0,
-		                          nullptr, 0, nullptr);
-	}
 	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, cs_view.pipeline);
 	vk_buffer.dispatch(mesh_groups, instances, 1);
 
-	// 2. Targeted compute -> vertex barrier before pass-through VS reads BDA arena.
+	// 2. Targeted compute -> drawIndirect + vertex barrier before pass-through VS reads compacted list.
 	const vk::MemoryBarrier barrier {
 	    .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
-	    .dstAccessMask = vk::AccessFlagBits::eShaderRead};
-	vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-	                          vk::PipelineStageFlagBits::eVertexShader, {}, 1, &barrier, 0,
-	                          nullptr, 0, nullptr);
+	    .dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead | vk::AccessFlagBits::eShaderRead};
+	vk_buffer.pipelineBarrier(
+	    vk::PipelineStageFlagBits::eComputeShader,
+	    vk::PipelineStageFlagBits::eDrawIndirect | vk::PipelineStageFlagBits::eVertexShader, {}, 1,
+	    &barrier, 0, nullptr, 0, nullptr);
 
-	// 3. Draw pass-through VS + original PS.
+	// 3. Draw ONLY alive, non-culled primitives via vkCmdDrawIndirect!
 	std::array<PreparedBindings*, 1> ps_stage {};
 	const auto gfx_stages = pixel_bindings != nullptr
 	                            ? (ps_stage[0] = pixel_bindings, std::span {ps_stage.data(), 1u})
@@ -1593,8 +1608,8 @@ void RenderExecutor::ExecuteMeshFallbackDraw(
 	buffer.BindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 	auto&         occlusion_queries = m_context.GetOcclusionQueries();
 	const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);
-	vk_buffer.draw(mod.mesh_fb_max_prims * mod.mesh_fb_prim_size,
-	               static_cast<uint32_t>(total_groups), 0, 0);
+	vk_buffer.drawIndirect(m_mesh_fb_data_buffer->Handle(), slice_offset, 1u,
+	                       sizeof(vk::DrawIndirectCommand));
 	occlusion_queries.End(vk_buffer, occlusion_query);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, instances);

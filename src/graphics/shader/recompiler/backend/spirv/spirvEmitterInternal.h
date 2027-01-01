@@ -152,6 +152,9 @@ struct EmitterState {
 	uint32_t                   mesh_cull                             = 0;
 	uint32_t                   mesh_payload                          = 0;
 	uint32_t                   mesh_fallback_header_var              = 0;
+	uint32_t                   mesh_fb_alive_count                   = 0;
+	uint32_t                   mesh_fb_global_base                   = 0;
+	uint32_t                   mesh_fb_alive_prims                   = 0;
 	uint32_t                   entry_label                           = 0;
 	uint32_t                   current_label                         = 0;
 	const IR::Block*           current_block                         = nullptr;

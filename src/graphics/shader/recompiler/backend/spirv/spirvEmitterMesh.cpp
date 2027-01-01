@@ -125,6 +125,12 @@ void EmitMeshFallbackEntryPoint(EmitterState& state) {
 	EmitLabel(state, state.builder.AllocateId());
 	state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state), state.builder.AllocateId(),
 	                          state.mesh_guest_func);
+	const auto init_local = EmitLocalInvocationIndex(state);
+	const auto is_init_0 = Binary(state, spv::OpIEqual, TypeBool(state), init_local, ConstantU32(state, 0));
+	EmitIfCondition(state, is_init_0, [&] {
+		state.builder.AddFunction(spv::OpStore, state.mesh_fb_alive_count, ConstantU32(state, 0));
+		state.builder.AddFunction(spv::OpStore, state.mesh_fb_global_base, ConstantU32(state, 0));
+	});
 	EmitBarrier(state);
 
 	const auto raw_verts = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
@@ -142,13 +148,19 @@ void EmitMeshFallbackEntryPoint(EmitterState& state) {
 	                  ConstantU32(state, mesh.max_primitives)),
 	           raw_prims, ConstantU32(state, mesh.max_primitives));
 
-	// Load 64-bit output buffer base address from mesh_fallback_header binding 250.
-	const auto hdr_ptr = state.builder.AllocateId();
+	// Load 64-bit output buffer base address (member 0) and indirect header address (member 1).
+	const auto hdr_ptr0 = state.builder.AllocateId();
 	state.builder.AddFunction(
 	    spv::OpAccessChain, TypePointer(state, spv::StorageClassStorageBuffer, TypeU64(state)),
-	    hdr_ptr, state.mesh_fallback_header_var, ConstantU32(state, 0));
+	    hdr_ptr0, state.mesh_fallback_header_var, ConstantU32(state, 0));
 	const auto out_addr = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpLoad, TypeU64(state), out_addr, hdr_ptr);
+	state.builder.AddFunction(spv::OpLoad, TypeU64(state), out_addr, hdr_ptr0);
+	const auto hdr_ptr1 = state.builder.AllocateId();
+	state.builder.AddFunction(
+	    spv::OpAccessChain, TypePointer(state, spv::StorageClassStorageBuffer, TypeU64(state)),
+	    hdr_ptr1, state.mesh_fallback_header_var, ConstantU32(state, 1));
+	const auto indirect_addr = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeU64(state), indirect_addr, hdr_ptr1);
 
 	const auto group_id    = EmitLoadWorkgroupLinearId(state);
 	const auto group_id_64 = Unary(state, spv::OpUConvert, TypeU64(state), group_id);
@@ -222,6 +234,71 @@ void EmitMeshFallbackEntryPoint(EmitterState& state) {
 				                          ConstantU32(state, half));
 				EmitPhysicalStore(state, p_base, p_off, TypeU32(state), pid);
 			}
+			const auto null_bit =
+			    EmitBinaryU32(state, spv::OpBitwiseAnd, packed, ConstantU32(state, 0x80000000u));
+			const auto alive =
+			    Binary(state, spv::OpIEqual, TypeBool(state), null_bit, ConstantU32(state, 0u));
+			EmitIfCondition(state, alive, [&] {
+				const auto local_slot = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpAtomicIAdd, TypeU32(state), local_slot,
+				                          state.mesh_fb_alive_count,
+				                          ConstantU32(state, spv::ScopeWorkgroup),
+				                          ConstantU32(state, spv::MemorySemanticsMaskNone),
+				                          ConstantU32(state, 1u));
+				const auto dst = MeshElement(state, state.mesh_fb_alive_prims,
+				                             spv::StorageClassWorkgroup, TypeU32(state), local_slot);
+				state.builder.AddFunction(spv::OpStore, dst, index);
+			});
+		});
+	}
+	// Compact alive primitives: ONE device atomic per non-empty meshlet (zero wasted VS threads!).
+	state.lane_half = 0;
+	EmitBarrier(state);
+	const auto alive_count = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeU32(state), alive_count, state.mesh_fb_alive_count);
+	const auto has_alive =
+	    Binary(state, spv::OpINotEqual, TypeBool(state), alive_count, ConstantU32(state, 0u));
+	const auto claim_cond = Binary(
+	    state, spv::OpLogicalAnd, TypeBool(state),
+	    Binary(state, spv::OpIEqual, TypeBool(state), EmitLocalInvocationIndex(state),
+	           ConstantU32(state, 0u)),
+	    has_alive);
+	EmitIfCondition(state, claim_cond, [&] {
+		const auto add_verts = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpIMul, TypeU32(state), add_verts, alive_count,
+		                          ConstantU32(state, mesh.output_primitive_size));
+		const auto ind_ptr = Unary(state, spv::OpConvertUToPtr,
+		                           TypePointer(state, spv::StorageClassPhysicalStorageBuffer, TypeU32(state)),
+		                           indirect_addr);
+		const auto base_vtx = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAtomicIAdd, TypeU32(state), base_vtx, ind_ptr,
+		                          ConstantU32(state, spv::ScopeDevice),
+		                          ConstantU32(state, spv::MemorySemanticsMaskNone), add_verts);
+		state.builder.AddFunction(spv::OpStore, state.mesh_fb_global_base, base_vtx);
+	});
+	EmitBarrier(state);
+	const auto global_vtx_base = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeU32(state), global_vtx_base, state.mesh_fb_global_base);
+	const auto global_prim_base = Binary(state, spv::OpUDiv, TypeU32(state), global_vtx_base,
+	                                     ConstantU32(state, mesh.output_primitive_size));
+	const auto group_shifted = Binary(state, spv::OpShiftLeftLogical, TypeU32(state), group_id,
+	                                  ConstantU32(state, 12u));
+	for (uint32_t half = 0; half < state.lane_count; half++) {
+		state.lane_half = half;
+		const auto idx  = EmitLocalInvocationIndex(state);
+		const auto cond = Binary(state, spv::OpULessThan, TypeBool(state), idx, alive_count);
+		EmitIfCondition(state, cond, [&] {
+			const auto pid = MeshLoad(state, state.mesh_fb_alive_prims,
+			                          spv::StorageClassWorkgroup, TypeU32(state), idx);
+			const auto packed_ref = EmitBinaryU32(state, spv::OpBitwiseOr, group_shifted, pid);
+			const auto dst_slot = Unary(state, spv::OpUConvert, TypeU64(state),
+			                            EmitAddU32(state, global_prim_base, idx));
+			const auto dst_off = Binary(state, spv::OpIAdd, TypeU64(state),
+			                            ConstantU64(state, 16u),
+			                            Binary(state, spv::OpShiftLeftLogical, TypeU64(state),
+			                                   dst_slot, ConstantU32(state, 2u)));
+			const auto dst_addr = Binary(state, spv::OpIAdd, TypeU64(state), indirect_addr, dst_off);
+			EmitPhysicalStore(state, dst_addr, 0u, TypeU32(state), packed_ref);
 		});
 	}
 	state.lane_half = 0;
@@ -243,6 +320,14 @@ void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
 			              type, shared ? mesh.max_vertices : state.lane_count);
 		}
 		state.mesh_allocation = MeshArray(state, spv::StorageClassWorkgroup, TypeU32(state), 2);
+		state.mesh_fb_alive_count = state.builder.DefineGlobalVariable(
+		    TypePointer(state, spv::StorageClassWorkgroup, TypeU32(state)),
+		    spv::StorageClassWorkgroup);
+		state.mesh_fb_global_base = state.builder.DefineGlobalVariable(
+		    TypePointer(state, spv::StorageClassWorkgroup, TypeU32(state)),
+		    spv::StorageClassWorkgroup);
+		state.mesh_fb_alive_prims = MeshArray(
+		    state, spv::StorageClassWorkgroup, TypeU32(state), std::max(mesh.max_primitives, 1u));
 		state.mesh_primitive_data[0] =
 		    MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.lane_count);
 		if (mesh.output_primitive_id) {
@@ -606,24 +691,20 @@ std::vector<uint32_t> BuildMeshFallbackVertexShader(const IR::CompiledShaderInfo
 	b.AddFunction(spv::OpStore, v_pos, c_v40);
 
 	const auto vid_i = b.AllocateId(); b.AddFunction(spv::OpLoad, t_i32, vid_i, v_vid);
-	const auto iid_i = b.AllocateId(); b.AddFunction(spv::OpLoad, t_i32, iid_i, v_iid);
 	const auto vid_u = b.AllocateId(); b.AddFunction(spv::OpBitcast, t_u32, vid_u, vid_i);
-	const auto iid_u = b.AllocateId(); b.AddFunction(spv::OpBitcast, t_u32, iid_u, iid_i);
-	const auto prim_id = b.AllocateId();
-	const auto corner  = b.AllocateId();
-	b.AddFunction(spv::OpUDiv, t_u32, prim_id, vid_u, c_u32(layout.prim_size));
+	const auto alive_slot = b.AllocateId();
+	const auto corner     = b.AllocateId();
+	b.AddFunction(spv::OpUDiv, t_u32, alive_slot, vid_u, c_u32(layout.prim_size));
 	b.AddFunction(spv::OpUMod, t_u32, corner, vid_u, c_u32(layout.prim_size));
 
 	const auto p_hdr0 = b.AllocateId();
 	b.AddFunction(spv::OpAccessChain, p_ssbo_u64, p_hdr0, v_hdr, c_u32(0));
 	const auto out_addr = b.AllocateId();
 	b.AddFunction(spv::OpLoad, t_u64, out_addr, p_hdr0);
-
-	const auto iid_64 = b.AllocateId(); b.AddFunction(spv::OpUConvert, t_u64, iid_64, iid_u);
-	const auto g_off  = b.AllocateId();
-	b.AddFunction(spv::OpIMul, t_u64, g_off, iid_64, c_u64(uint64_t {off.group_dwords} * 4u));
-	const auto g_base = b.AllocateId();
-	b.AddFunction(spv::OpIAdd, t_u64, g_base, out_addr, g_off);
+	const auto p_hdr1 = b.AllocateId();
+	b.AddFunction(spv::OpAccessChain, p_ssbo_u64, p_hdr1, v_hdr, c_u32(1));
+	const auto indirect_addr = b.AllocateId();
+	b.AddFunction(spv::OpLoad, t_u64, indirect_addr, p_hdr1);
 
 	auto load_u32 = [&](uint32_t addr) {
 		const auto p = b.AllocateId(); b.AddFunction(spv::OpConvertUToPtr, p_phys_u32, p, addr);
@@ -631,17 +712,24 @@ std::vector<uint32_t> BuildMeshFallbackVertexShader(const IR::CompiledShaderInfo
 		b.AddFunction(spv::OpLoad, t_u32, v, p, spv::MemoryAccessAlignedMask, uint32_t {4});
 		return v;
 	};
+	// Read compacted (group_id << 12) | prim_id entry — every vertex launched here is guaranteed alive!
+	const auto as_64   = b.AllocateId(); b.AddFunction(spv::OpUConvert, t_u64, as_64, alive_slot);
+	const auto ref_off = b.AllocateId(); b.AddFunction(spv::OpShiftLeftLogical, t_u64, ref_off, as_64, c_u32(2u));
+	const auto ref_o2  = b.AllocateId(); b.AddFunction(spv::OpIAdd, t_u64, ref_o2, ref_off, c_u64(16u));
+	const auto ref_ptr = b.AllocateId(); b.AddFunction(spv::OpIAdd, t_u64, ref_ptr, indirect_addr, ref_o2);
+	const auto packed_ref = load_u32(ref_ptr);
+	const auto group_id   = b.AllocateId();
+	const auto prim_id    = b.AllocateId();
+	b.AddFunction(spv::OpShiftRightLogical, t_u32, group_id, packed_ref, c_u32(12u));
+	b.AddFunction(spv::OpBitwiseAnd, t_u32, prim_id, packed_ref, c_u32(0xfffu));
+
+	const auto gid_64 = b.AllocateId(); b.AddFunction(spv::OpUConvert, t_u64, gid_64, group_id);
+	const auto g_off  = b.AllocateId();
+	b.AddFunction(spv::OpIMul, t_u64, g_off, gid_64, c_u64(uint64_t {off.group_dwords} * 4u));
+	const auto g_base = b.AllocateId();
+	b.AddFunction(spv::OpIAdd, t_u64, g_base, out_addr, g_off);
+
 	const auto actual_verts = load_u32(g_base);
-	const auto g_base_4 = b.AllocateId(); b.AddFunction(spv::OpIAdd, t_u64, g_base_4, g_base, c_u64(4u));
-	const auto actual_prims = load_u32(g_base_4);
-
-	const auto in_prims = b.AllocateId();
-	b.AddFunction(spv::OpULessThan, t_bool, in_prims, prim_id, actual_prims);
-	const auto l_p_ok = b.AllocateId(), l_end = b.AllocateId();
-	b.AddFunction(spv::OpSelectionMerge, l_end, spv::SelectionControlMaskNone);
-	b.AddFunction(spv::OpBranchConditional, in_prims, l_p_ok, l_end);
-
-	b.AddFunction(spv::OpLabel, l_p_ok);
 	const auto pid_64 = b.AllocateId(); b.AddFunction(spv::OpUConvert, t_u64, pid_64, prim_id);
 	const auto p_rel  = b.AllocateId();
 	b.AddFunction(spv::OpIMul, t_u64, p_rel, pid_64, c_u64(uint64_t {off.prim_stride_dwords} * 4u));
@@ -649,24 +737,16 @@ std::vector<uint32_t> BuildMeshFallbackVertexShader(const IR::CompiledShaderInfo
 	b.AddFunction(spv::OpIAdd, t_u64, p_rel2, p_rel, c_u64(uint64_t {off.prims_off_dwords} * 4u));
 	const auto p_addr = b.AllocateId(); b.AddFunction(spv::OpIAdd, t_u64, p_addr, g_base, p_rel2);
 	const auto packed = load_u32(p_addr);
-	const auto null_b = b.AllocateId();
-	b.AddFunction(spv::OpBitwiseAnd, t_u32, null_b, packed, c_u32(0x80000000u));
-	const auto alive  = b.AllocateId();
-	b.AddFunction(spv::OpIEqual, t_bool, alive, null_b, c_u32(0u));
-	const auto l_alive = b.AllocateId(), l_p_end = b.AllocateId();
-	b.AddFunction(spv::OpSelectionMerge, l_p_end, spv::SelectionControlMaskNone);
-	b.AddFunction(spv::OpBranchConditional, alive, l_alive, l_p_end);
 
-	b.AddFunction(spv::OpLabel, l_alive);
 	const auto shift = b.AllocateId();
 	b.AddFunction(spv::OpIMul, t_u32, shift, corner, c_u32(10u));
 	const auto v_idx = b.AllocateId();
 	b.AddFunction(spv::OpBitFieldUExtract, t_u32, v_idx, packed, shift, c_u32(9u));
 	const auto v_ok  = b.AllocateId();
 	b.AddFunction(spv::OpULessThan, t_bool, v_ok, v_idx, actual_verts);
-	const auto l_emit = b.AllocateId(), l_a_end = b.AllocateId();
-	b.AddFunction(spv::OpSelectionMerge, l_a_end, spv::SelectionControlMaskNone);
-	b.AddFunction(spv::OpBranchConditional, v_ok, l_emit, l_a_end);
+	const auto l_emit = b.AllocateId(), l_end = b.AllocateId();
+	b.AddFunction(spv::OpSelectionMerge, l_end, spv::SelectionControlMaskNone);
+	b.AddFunction(spv::OpBranchConditional, v_ok, l_emit, l_end);
 
 	b.AddFunction(spv::OpLabel, l_emit);
 	const auto vi_64 = b.AllocateId(); b.AddFunction(spv::OpUConvert, t_u64, vi_64, v_idx);
@@ -702,12 +782,6 @@ std::vector<uint32_t> BuildMeshFallbackVertexShader(const IR::CompiledShaderInfo
 		const auto l_i32  = b.AllocateId(); b.AddFunction(spv::OpBitcast, t_i32, l_i32, l_u32);
 		b.AddFunction(spv::OpStore, v_layer, l_i32);
 	}
-	b.AddFunction(spv::OpBranch, l_a_end);
-
-	b.AddFunction(spv::OpLabel, l_a_end);
-	b.AddFunction(spv::OpBranch, l_p_end);
-
-	b.AddFunction(spv::OpLabel, l_p_end);
 	b.AddFunction(spv::OpBranch, l_end);
 
 	b.AddFunction(spv::OpLabel, l_end);
