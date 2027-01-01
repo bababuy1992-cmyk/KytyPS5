@@ -1,3 +1,4 @@
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/profiler.h"
@@ -209,8 +210,8 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	const bool  with_depth    = rendering.depth_format != vk::Format::eUndefined ||
 	                            rendering.stencil_format != vk::Format::eUndefined;
 	const bool  mesh          = vertex.info.stage == ShaderType::Mesh;
-	EXIT_NOT_IMPLEMENTED(mesh && !graphics.mesh_shader_enabled);
-	const bool rect_list = static_params.patch_control_points != 0 && stages[1] == nullptr;
+	const bool  mesh_fallback = mesh && !graphics.mesh_shader_enabled;
+	const bool  rect_list     = static_params.patch_control_points != 0 && stages[1] == nullptr;
 
 	vk::ShaderModule tess_control_shader_module = nullptr;
 	vk::ShaderModule tess_eval_shader_module    = nullptr;
@@ -227,11 +228,23 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 	vk::PipelineShaderStageCreateInfo shader_stages[4] {};
 	uint32_t                          shader_stage_count = 0;
-	for (const auto* stage: stages) {
-		if (stage != nullptr) {
-			shader_stages[shader_stage_count++] = {.stage  = NativeShaderStage(stage->info.stage),
-			                                       .module = stage->module,
+	if (mesh_fallback) {
+		EXIT_IF(vertex.mesh_fallback_vs == nullptr);
+		shader_stages[shader_stage_count++] = {.stage  = vk::ShaderStageFlagBits::eVertex,
+		                                       .module = vertex.mesh_fallback_vs,
+		                                       .pName  = "main"};
+		if (pixel != nullptr) {
+			shader_stages[shader_stage_count++] = {.stage  = vk::ShaderStageFlagBits::eFragment,
+			                                       .module = pixel->module,
 			                                       .pName  = "main"};
+		}
+	} else {
+		for (const auto* stage: stages) {
+			if (stage != nullptr) {
+				shader_stages[shader_stage_count++] = {.stage  = NativeShaderStage(stage->info.stage),
+				                                       .module = stage->module,
+				                                       .pName  = "main"};
+			}
 		}
 	}
 	if (task_module) {
@@ -275,9 +288,21 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	vertex_input_info.pVertexAttributeDescriptions    = input_attr;
 
 	vk::PipelineInputAssemblyStateCreateInfo input_assembly {};
-	input_assembly.topology = static_params.topology;
-	input_assembly.primitiveRestartEnable =
-	    static_params.primitive_restart_enable ? VK_TRUE : VK_FALSE;
+	if (mesh_fallback) {
+		constexpr std::array fb_topos {vk::PrimitiveTopology::ePointList,
+		                               vk::PrimitiveTopology::eLineList,
+		                               vk::PrimitiveTopology::eTriangleList};
+		input_assembly.topology = fb_topos[std::clamp(vertex.mesh_fb_prim_size, 1u, 3u) - 1u];
+		input_assembly.primitiveRestartEnable = VK_FALSE;
+		vertex_input_info.vertexBindingDescriptionCount   = 0;
+		vertex_input_info.pVertexBindingDescriptions      = nullptr;
+		vertex_input_info.vertexAttributeDescriptionCount = 0;
+		vertex_input_info.pVertexAttributeDescriptions    = nullptr;
+	} else {
+		input_assembly.topology = static_params.topology;
+		input_assembly.primitiveRestartEnable =
+		    static_params.primitive_restart_enable ? VK_TRUE : VK_FALSE;
+	}
 
 	vk::PipelineViewportDepthClipControlCreateInfoEXT depth_clip_control {};
 	depth_clip_control.negativeOneToOne = (static_params.negative_one_to_one ? VK_TRUE : VK_FALSE);
@@ -344,15 +369,50 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 	std::vector<vk::DescriptorSetLayoutBinding> descriptor_bindings;
 	pipeline.push_stages = vk::ShaderStageFlagBits::eFragment;
-	if (task_module) {
-		pipeline.push_stages |= vk::ShaderStageFlagBits::eTaskEXT;
-	}
-	for (const auto* stage: stages) {
-		if (stage != nullptr) {
-			const auto native_stage = NativeShaderStage(stage->info.stage);
-			AddLayoutBindings(descriptor_bindings, stage->info, native_stage);
-			pipeline.uses_image_heap |= stage->info.info.uses_image_heap;
-			pipeline.push_stages |= native_stage;
+	if (mesh_fallback) {
+		pipeline.push_stages |= vk::ShaderStageFlagBits::eVertex;
+		descriptor_bindings.push_back(
+		    {ShaderRecompiler::Spirv::MeshFallbackHeaderBinding,
+		     vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eVertex, nullptr});
+		if (pixel != nullptr) {
+			AddLayoutBindings(descriptor_bindings, pixel->info, vk::ShaderStageFlagBits::eFragment);
+			pipeline.uses_image_heap |= pixel->info.info.uses_image_heap;
+		}
+		// Build companion compute pipeline for the lowered mesh shader.
+		std::vector<vk::DescriptorSetLayoutBinding> cs_bindings;
+		AddLayoutBindings(cs_bindings, vertex.info, vk::ShaderStageFlagBits::eCompute);
+		cs_bindings.push_back(
+		    {ShaderRecompiler::Spirv::MeshFallbackHeaderBinding,
+		     vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute, nullptr});
+		PipelineCache::Pipeline cs_pipe {};
+		cs_pipe.uses_image_heap = vertex.info.info.uses_image_heap;
+		cs_pipe.push_stages     = vk::ShaderStageFlagBits::eCompute;
+		CreateLayouts(graphics, cs_pipe, cs_bindings);
+		vk::ComputePipelineCreateInfo cs_info {};
+		cs_info.stage  = {.stage  = vk::ShaderStageFlagBits::eCompute,
+		                  .module = vertex.module,
+		                  .pName  = "main"};
+		cs_info.layout = cs_pipe.pipeline_layout;
+		EXIT_NOT_IMPLEMENTED(graphics.device.createComputePipelines(driver_cache, 1, &cs_info,
+		                                                            nullptr, &cs_pipe.pipeline) !=
+		                     vk::Result::eSuccess);
+		pipeline.mesh_fb_cs_pipeline    = cs_pipe.pipeline;
+		pipeline.mesh_fb_cs_layout      = cs_pipe.pipeline_layout;
+		pipeline.mesh_fb_cs_desc_layout = cs_pipe.descriptor_set_layout;
+		pipeline.mesh_fb_cs_push_stages = cs_pipe.push_stages;
+		pipeline.mesh_fb_cs_push_desc   = cs_pipe.uses_push_descriptors;
+		pipeline.mesh_fb_cs_image_heap  = cs_pipe.uses_image_heap;
+	} else {
+		if (task_module) {
+			pipeline.push_stages |= vk::ShaderStageFlagBits::eTaskEXT;
+		}
+		for (const auto* stage: stages) {
+			if (stage != nullptr) {
+				const auto native_stage = NativeShaderStage(stage->info.stage);
+				AddLayoutBindings(descriptor_bindings, stage->info, native_stage);
+				pipeline.uses_image_heap |= stage->info.info.uses_image_heap;
+				pipeline.push_stages |= native_stage;
+			}
 		}
 	}
 	CreateLayouts(graphics, pipeline, descriptor_bindings);
@@ -399,8 +459,8 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	pipeline_info.pNext                    = &rendering_info;
 	pipeline_info.stageCount               = shader_stage_count;
 	pipeline_info.pStages                  = shader_stages;
-	pipeline_info.pVertexInputState        = mesh ? nullptr : &vertex_input_info;
-	pipeline_info.pInputAssemblyState      = mesh ? nullptr : &input_assembly;
+	pipeline_info.pVertexInputState        = (mesh && !mesh_fallback) ? nullptr : &vertex_input_info;
+	pipeline_info.pInputAssemblyState      = (mesh && !mesh_fallback) ? nullptr : &input_assembly;
 	vk::PipelineTessellationStateCreateInfo tessellation_state {};
 	tessellation_state.patchControlPoints = static_params.patch_control_points;
 	pipeline_info.pTessellationState =

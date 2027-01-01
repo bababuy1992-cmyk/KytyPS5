@@ -1,3 +1,4 @@
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
 
 #include "common/assert.h"
@@ -1051,6 +1052,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	const bool  mesh_active   = state.vertex_info[0].stage.module->info.stage == ShaderType::Mesh;
 	const bool  mesh_task     = state.vertex_info[0].stage.module->mesh_task;
 	const auto& mesh          = state.vertex_info[0].mesh;
+	const bool  mesh_fallback = mesh_active && !m_context.GetGraphics().mesh_shader_enabled;
 	const auto& limits        = m_context.GetGraphics().mesh_shader_properties;
 	uint32_t    mesh_groups   = 0;
 	if (mesh_active) {
@@ -1075,10 +1077,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			return;
 		}
 		mesh_groups = (primitives - 1u) / mesh.primitives_per_group + 1u;
-		if (mesh_groups > limits.maxMeshWorkGroupCount[0] ||
-		    draw.instance_count > limits.maxMeshWorkGroupCount[1] ||
-		    static_cast<uint64_t>(mesh_groups) * draw.instance_count >
-		        limits.maxMeshWorkGroupTotalCount) {
+		if (!mesh_fallback &&
+		    (mesh_groups > limits.maxMeshWorkGroupCount[0] ||
+		     draw.instance_count > limits.maxMeshWorkGroupCount[1] ||
+		     static_cast<uint64_t>(mesh_groups) * draw.instance_count >
+		         limits.maxMeshWorkGroupTotalCount)) {
 			EXIT("mesh draw exceeds host workgroup limits: %ux%u\n", mesh_groups,
 			     draw.instance_count);
 		}
@@ -1151,6 +1154,21 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	// Resource preparation above may synchronously finish and restart the scheduler. From this
 	// point onward, every operation targets the current command buffer and cannot touch guest
 	// memory.
+	if (mesh_fallback) {
+		using ShaderRecompiler::IR::PushData;
+		const std::array<uint32_t, PushData::MeshDrawDwordCount> draw_data {
+		    draw.index_count,
+		    static_cast<uint32_t>(emit.vertex_offset),
+		    index_source.guest_element_size,
+		    static_cast<uint32_t>(mesh_indices),
+		    static_cast<uint32_t>(mesh_indices >> 32u)};
+		ExecuteMeshFallbackDraw(
+		    buffer, state, rendering, pipeline, bindings.vertex[0],
+		    state.ps_active ? &bindings.pixel : nullptr, mesh_groups, draw.instance_count,
+		    draw_data, buffer.GetUserConfig().GetObjectId(),
+		    state.ps_input_info.object_primitive_id, feedback_aspects, stages);
+		return;
+	}
 	auto vk_buffer = buffer.Handle();
 	if (!mesh_active) {
 		CommitVertexBuffers(vk_buffer, vertex_bindings);
@@ -1470,6 +1488,104 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer) {
 	                    {src.desc.view_info.base_level, 1, src.desc.view_info.base_layer, 1},
 	                    {dst.desc.view_info.base_level, 1, dst.desc.view_info.base_layer, 1});
 	return true;
+}
+
+
+void RenderExecutor::ExecuteMeshFallbackDraw(
+    CommandBuffer& buffer, const DrawRenderState& state, const RenderState& rendering,
+    const PipelineCache::Pipeline& pipeline, PreparedBindings& mesh_bindings,
+    PreparedBindings* pixel_bindings, uint32_t mesh_groups, uint32_t instances,
+    std::span<const uint32_t> draw_data, uint32_t object_id, bool has_object_id,
+    vk::ImageAspectFlags feedback_aspects, std::span<PreparedBindings* const> all_stages) {
+	using ShaderRecompiler::IR::PushData;
+	(void)all_stages;
+	const auto& mod = *state.vertex_info[0].stage.module;
+	const uint64_t total_groups = uint64_t {mesh_groups} * instances;
+	if (total_groups == 0 || mod.mesh_fb_group_dwords == 0 || mod.mesh_fb_max_prims == 0) {
+		return;
+	}
+	const uint64_t needed_bytes = total_groups * uint64_t {mod.mesh_fb_group_dwords} * 4ull;
+	auto&          graphics     = m_context.GetGraphics();
+	auto&          sched        = m_context.GetCommandScheduler();
+	if (m_mesh_fb_data_buffer == nullptr || m_mesh_fb_data_buffer->Size() < needed_bytes) {
+		if (m_mesh_fb_data_buffer != nullptr) {
+			sched.DeferOperation(
+			    [old = std::move(m_mesh_fb_data_buffer)]() mutable { old.reset(); });
+		}
+		const uint64_t alloc_size = std::max<uint64_t>(needed_bytes, 16ull * 1024ull * 1024ull);
+		m_mesh_fb_data_buffer = std::make_unique<Buffer>(
+		    graphics, sched, MemoryUsage::DeviceLocal, 0,
+		    vk::BufferUsageFlagBits::eStorageBuffer |
+		        vk::BufferUsageFlagBits::eShaderDeviceAddress,
+		    alloc_size);
+	}
+	const std::array<uint64_t, 2> header {m_mesh_fb_data_buffer->BufferDeviceAddress(), 0ull};
+	auto& stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+	const auto hdr_offset = stream.Copy(header.data(), sizeof(header), 16);
+	const vk::DescriptorBufferInfo hdr_info {stream.Handle(), hdr_offset, sizeof(header)};
+
+	auto vk_buffer = buffer.Handle();
+	buffer.EndRendering();
+
+	// 1. Run lowered mesh shader as compute, writing vertex/primitive records to BDA arena.
+	PipelineCache::Pipeline cs_view {};
+	cs_view.pipeline_layout       = pipeline.mesh_fb_cs_layout;
+	cs_view.pipeline              = pipeline.mesh_fb_cs_pipeline;
+	cs_view.descriptor_set_layout = pipeline.mesh_fb_cs_desc_layout;
+	cs_view.push_stages           = pipeline.mesh_fb_cs_push_stages;
+	cs_view.uses_push_descriptors = pipeline.mesh_fb_cs_push_desc;
+	cs_view.uses_image_heap       = pipeline.mesh_fb_cs_image_heap;
+	PreparedBindings* cs_stage = &mesh_bindings;
+	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, cs_view,
+	               std::span {&cs_stage, 1u}, &hdr_info);
+	if (!draw_data.empty()) {
+		vk_buffer.pushConstants(cs_view.pipeline_layout, cs_view.push_stages, 0,
+		                        static_cast<uint32_t>(draw_data.size_bytes()), draw_data.data());
+	}
+	// WAR guard: ensure any prior fallback VS read finishes before overwriting the shared arena.
+	const vk::MemoryBarrier war_barrier {
+	    .srcAccessMask = vk::AccessFlagBits::eShaderRead,
+	    .dstAccessMask = vk::AccessFlagBits::eShaderWrite};
+	vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eVertexShader,
+	                          vk::PipelineStageFlagBits::eComputeShader, {}, 1, &war_barrier, 0,
+	                          nullptr, 0, nullptr);
+	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, cs_view.pipeline);
+	vk_buffer.dispatch(mesh_groups, instances, 1);
+
+	// 2. Targeted compute -> vertex barrier before pass-through VS reads BDA arena.
+	const vk::MemoryBarrier barrier {
+	    .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+	    .dstAccessMask = vk::AccessFlagBits::eShaderRead};
+	vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+	                          vk::PipelineStageFlagBits::eVertexShader, {}, 1, &barrier, 0,
+	                          nullptr, 0, nullptr);
+
+	// 3. Draw pass-through VS + original PS.
+	std::array<PreparedBindings*, 1> ps_stage {};
+	const auto gfx_stages = pixel_bindings != nullptr
+	                            ? (ps_stage[0] = pixel_bindings, std::span {ps_stage.data(), 1u})
+	                            : std::span<PreparedBindings* const> {};
+	CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, gfx_stages, &hdr_info);
+	if (has_object_id) {
+		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
+		                        PushData::ObjectIdDword * sizeof(uint32_t), sizeof(object_id),
+		                        &object_id);
+	}
+	auto& dynamic_state = sched.GetDynamicState();
+	UpdateGraphicsDynamicState(buffer, dynamic_state, state.VertexStages().back(), m_targets.depth,
+	                           rendering);
+	dynamic_state.SetAttachmentFeedbackLoopAspects(feedback_aspects);
+	dynamic_state.Commit(graphics, vk_buffer);
+
+	buffer.BeginRendering(rendering);
+	buffer.BindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
+	auto&         occlusion_queries = m_context.GetOcclusionQueries();
+	const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);
+	vk_buffer.draw(mod.mesh_fb_max_prims * mod.mesh_fb_prim_size,
+	               static_cast<uint32_t>(total_groups), 0, 0);
+	occlusion_queries.End(vk_buffer, occlusion_query);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, instances);
 }
 
 } // namespace Libs::Graphics

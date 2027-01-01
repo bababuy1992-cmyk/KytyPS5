@@ -1,3 +1,4 @@
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 
 #include "common/alignment.h"
@@ -940,7 +941,8 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     vk::PipelineBindPoint              pipeline_bind_point,
                                     const PipelineCache::Pipeline&     pipeline,
-                                    std::span<PreparedBindings* const> prepared_bindings) {
+                                    std::span<PreparedBindings* const> prepared_bindings,
+                                    const vk::DescriptorBufferInfo*    mesh_fb_header) {
 	KYTY_PROFILER_FUNCTION();
 	auto                           vk_buffer              = buffer.Handle();
 	size_t                         image_descriptor_count = 0;
@@ -1101,6 +1103,15 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			                       start + static_cast<uint32_t>(prepared->shader_data.size())));
 			has_push_data = true;
 		}
+	}
+
+	if (mesh_fb_header != nullptr) {
+		vk::WriteDescriptorSet w {};
+		w.dstBinding      = ShaderRecompiler::Spirv::MeshFallbackHeaderBinding;
+		w.descriptorCount = 1;
+		w.descriptorType  = vk::DescriptorType::eStorageBuffer;
+		w.pBufferInfo     = mesh_fb_header;
+		m_descriptor_writes.push_back(w);
 	}
 
 	if (has_push_data && push_end_dword != 0) {

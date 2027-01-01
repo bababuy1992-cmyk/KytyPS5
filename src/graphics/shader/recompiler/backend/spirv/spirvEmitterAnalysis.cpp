@@ -249,13 +249,14 @@ void EmitStorageImageWrite(EmitterState& state, uint32_t resource, uint32_t mip_
 	EmitIndexSwitch(state, mip_lod, image.mip_count, 0, EmitWrite);
 }
 
-spv::ExecutionModel ExecutionModelForStage(ShaderType stage) {
+spv::ExecutionModel ExecutionModelForStage(ShaderType stage, bool mesh_fallback) {
 	switch (stage) {
 		case ShaderType::Local:
 		case ShaderType::Vertex: return spv::ExecutionModelVertex;
 		case ShaderType::TessellationControl: return spv::ExecutionModelTessellationControl;
 		case ShaderType::TessellationEvaluation: return spv::ExecutionModelTessellationEvaluation;
-		case ShaderType::Mesh: return spv::ExecutionModelMeshEXT; // MeshEXT
+		case ShaderType::Mesh:
+			return mesh_fallback ? spv::ExecutionModelGLCompute : spv::ExecutionModelMeshEXT;
 		case ShaderType::Pixel: return spv::ExecutionModelFragment;
 		default: return spv::ExecutionModelGLCompute;
 	}

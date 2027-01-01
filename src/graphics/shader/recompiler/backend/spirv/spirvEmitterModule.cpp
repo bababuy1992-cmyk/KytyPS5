@@ -382,6 +382,28 @@ void DefineDescriptors(EmitterState& state) {
 			}
 		}
 	}
+	if (state.program.stage == ShaderType::Mesh && state.profile.mesh_fallback) {
+		const auto hdr_struct = state.builder.DecoratedType(
+		    spv::OpTypeStruct,
+		    {{spv::OpMemberDecorate, {0, spv::DecorationOffset, 0}},
+		     {spv::OpMemberDecorate, {1, spv::DecorationOffset, 8}},
+		     {spv::OpDecorate, {spv::DecorationBlock}}},
+		    TypeU64(state), TypeU64(state));
+		state.mesh_fallback_header_var = state.builder.DefineGlobalVariable(
+		    TypePointer(state, spv::StorageClassStorageBuffer, hdr_struct),
+		    spv::StorageClassStorageBuffer);
+		state.builder.AddName(state.mesh_fallback_header_var, "mesh_fallback_header");
+		state.builder.AddAnnotation(spv::OpDecorate, state.mesh_fallback_header_var,
+		                            spv::DecorationDescriptorSet, 0);
+		state.builder.AddAnnotation(spv::OpDecorate, state.mesh_fallback_header_var,
+		                            spv::DecorationBinding, MeshFallbackHeaderBinding);
+		state.builder.AddAnnotation(spv::OpDecorate, state.mesh_fallback_header_var,
+		                            spv::DecorationNonWritable);
+		state.builder.RequireCapability(spv::CapabilityInt64);
+		state.builder.RequireCapability(spv::CapabilityPhysicalStorageBufferAddresses);
+		state.builder.RequireExtension("SPV_KHR_physical_storage_buffer");
+	}
+
 }
 
 } // namespace
@@ -494,9 +516,13 @@ void DefineInputs(EmitterState& state) {
 			state.inputs.push_back({{kind, 0, components, name}});
 		}
 	};
-	if (state.program.info.uses_lds && state.lds_storage_class == spv::StorageClassStorageBuffer) {
+	if ((state.program.info.uses_lds && state.lds_storage_class == spv::StorageClassStorageBuffer) ||
+	    (state.program.stage == ShaderType::Mesh && state.profile.mesh_fallback)) {
 		add_builtin(IR::StageInputKind::WorkgroupId, 3, "gl_WorkGroupID");
 		add_builtin(IR::StageInputKind::NumWorkgroups, 3, "gl_NumWorkGroups");
+	}
+	if (state.program.stage == ShaderType::Mesh && state.profile.mesh_fallback) {
+		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
 	}
 	if (state.lane_count == 2) {
 		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
@@ -747,7 +773,9 @@ void DefineModule(EmitterState& state) {
 		}
 	}
 	state.main_func = state.builder.AllocateId();
-	if (state.program.stage == ShaderType::Mesh) {
+	if (state.program.stage == ShaderType::Mesh && state.profile.mesh_fallback) {
+		state.mesh_guest_func = state.builder.AllocateId();
+	} else if (state.program.stage == ShaderType::Mesh) {
 		state.mesh_guest_func = state.builder.AllocateId();
 		state.builder.RequireCapability(spv::CapabilityMeshShadingEXT); // MeshShadingEXT
 		state.builder.RequireExtension("SPV_EXT_mesh_shader");
@@ -786,7 +814,8 @@ void DefineModule(EmitterState& state) {
 	}
 	const bool physical_addresses =
 	    state.program.info.uses_dma || state.program.info.uses_image_heap ||
-	    state.program.info.uses_device_address || state.program.info.ray_query;
+	    state.program.info.uses_device_address || state.program.info.ray_query ||
+	    (state.program.stage == ShaderType::Mesh && state.profile.mesh_fallback);
 	if (physical_addresses) {
 		state.builder.RequireCapability(spv::CapabilityInt64);
 		state.builder.RequireCapability(spv::CapabilityPhysicalStorageBufferAddresses);

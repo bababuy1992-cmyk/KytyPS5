@@ -81,8 +81,9 @@ template <class S, class Key> void IoKey(S& io, Key& key) {
 
 template <class S, class Module> void IoModule(S& io, Module& stage) {
 	// The handle comes from the SPIR-V; stored programs have no function code.
-	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task] = stage;
-	IoAll(io, id, info, specialization, rect_parameters, mesh_task);
+	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task,
+	       fb_vs, fb_gdw, fb_mv, fb_mp, fb_ps, fb_pid] = stage;
+	IoAll(io, id, info, specialization, rect_parameters, mesh_task, fb_gdw, fb_mv, fb_mp, fb_ps, fb_pid);
 }
 
 } // namespace
@@ -243,6 +244,22 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 				return false;
 			}
 			module.module = CompileSPV(spirv, m_graphics.device);
+			if (module.info.stage == ShaderType::Mesh && !m_graphics.mesh_shader_enabled &&
+			    module.mesh_fb_group_dwords != 0) {
+				const ShaderRecompiler::Spirv::MeshFallbackOutputLayout layout {
+				    .max_vertices   = module.mesh_fb_max_verts,
+				    .max_primitives = module.mesh_fb_max_prims,
+				    .prim_size      = module.mesh_fb_prim_size,
+				    .group_dwords   = module.mesh_fb_group_dwords,
+				    .has_layer =
+				        std::ranges::any_of(module.info.info.outputs,
+				                            [](const auto& o) { return o.kind == ShaderRecompiler::IR::StageOutputKind::Layer; }),
+				    .has_prim_id = module.mesh_fb_has_prim_id,
+				};
+				const auto vs_spv =
+				    ShaderRecompiler::Spirv::BuildMeshFallbackVertexShader(module.info, layout);
+				module.mesh_fallback_vs = CompileSPV(vs_spv, m_graphics.device);
+			}
 			program->second.modules.push_back(std::move(module));
 			break;
 		}

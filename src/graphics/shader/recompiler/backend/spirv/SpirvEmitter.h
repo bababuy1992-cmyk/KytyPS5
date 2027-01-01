@@ -28,7 +28,26 @@ struct Profile {
 	bool denorm_flush_to_zero_f32 = false;
 	// Run SPIR-V optimization passes, BDA load vectorization, and read-only buffer decorations.
 	bool optimize_spirv = false;
+	// Lower Mesh shaders to GLCompute writing vertices/indices to BDA buffers (when VK_EXT_mesh_shader is absent).
+	bool mesh_fallback = false;
 };
+
+struct MeshFallbackOutputLayout {
+	uint32_t vertex_dwords  = 0;
+	uint32_t max_vertices   = 0;
+	uint32_t max_primitives = 0;
+	uint32_t prim_size      = 3;
+	uint32_t group_dwords   = 4;
+	bool     has_layer      = false;
+	bool     has_prim_id    = false;
+};
+
+inline constexpr uint32_t MeshFallbackHeaderBinding = 250u;
+
+MeshFallbackOutputLayout ComputeMeshFallbackLayout(const IR::CompiledShaderInfo& info,
+                                                   const ShaderMeshInputInfo&    mesh);
+std::vector<uint32_t>    BuildMeshFallbackVertexShader(const IR::CompiledShaderInfo&   info,
+                                                       const MeshFallbackOutputLayout& layout);
 
 inline constexpr Profile DefaultProfile {};
 

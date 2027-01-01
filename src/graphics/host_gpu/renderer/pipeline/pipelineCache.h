@@ -124,6 +124,13 @@ struct ShaderModule {
 	std::vector<RectListParameter>               rect_parameters;
 	// Indirect mesh draw: a task shader reads the records and launches the groups.
 	bool                                         mesh_task = false;
+	// Software mesh->compute fallback (only populated when !graphics.mesh_shader_enabled).
+	vk::ShaderModule                             mesh_fallback_vs = nullptr;
+	uint32_t                                     mesh_fb_group_dwords = 0;
+	uint32_t                                     mesh_fb_max_verts    = 0;
+	uint32_t                                     mesh_fb_max_prims    = 0;
+	uint32_t                                     mesh_fb_prim_size    = 3;
+	bool                                         mesh_fb_has_prim_id  = false;
 };
 
 // A draw's depth target and its first color_count color targets.
@@ -196,6 +203,13 @@ public:
 		vk::ShaderStageFlags    push_stages;
 		bool                    uses_push_descriptors = false;
 		bool                    uses_image_heap       = false;
+		// Software mesh->compute fallback compute stage (null on native mesh & non-mesh pipelines).
+		vk::Pipeline            mesh_fb_cs_pipeline    = nullptr;
+		vk::PipelineLayout      mesh_fb_cs_layout      = nullptr;
+		vk::DescriptorSetLayout mesh_fb_cs_desc_layout = nullptr;
+		vk::ShaderStageFlags    mesh_fb_cs_push_stages {};
+		bool                    mesh_fb_cs_push_desc   = false;
+		bool                    mesh_fb_cs_image_heap  = false;
 	};
 
 	// Reads the shaders and registers bound in `command` into the state's shader stages.

@@ -213,7 +213,8 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .relaxed_float          = Config::RelaxedShaderFloatEnabled(),
 	        .ray_query              = graphics.ray_query_enabled,
 	        .denorm_flush_to_zero_f32 = false,
-	        .optimize_spirv         = true};
+	        .optimize_spirv         = true,
+	        .mesh_fallback          = !graphics.mesh_shader_enabled};
 }
 
 std::filesystem::path ShaderStorePath() {
@@ -334,7 +335,21 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	    options.input_info.pixel->parameter_mode == ShaderPixelParameterMode::Rectangle) {
 		module.rect_parameters = RectListParameters(*options.input_info.pixel, module.info);
 	} else if (key.stage == ShaderType::Mesh) {
-		module.mesh_task = options.input_info.vertex->indirect_draw;
+		if (!m_graphics.mesh_shader_enabled) {
+			const auto layout = ShaderRecompiler::Spirv::ComputeMeshFallbackLayout(
+			    module.info, options.input_info.vertex->mesh);
+			const auto vs_spv =
+			    ShaderRecompiler::Spirv::BuildMeshFallbackVertexShader(module.info, layout);
+			ValidateShaderSpirv("MS_FB_VS", key.hash, vs_spv, profile.maintenance8);
+			module.mesh_fallback_vs     = CompileSPV(vs_spv, m_graphics.device);
+			module.mesh_fb_group_dwords = layout.group_dwords;
+			module.mesh_fb_max_verts    = layout.max_vertices;
+			module.mesh_fb_max_prims    = layout.max_primitives;
+			module.mesh_fb_prim_size    = layout.prim_size;
+			module.mesh_fb_has_prim_id  = layout.has_prim_id;
+		} else {
+			module.mesh_task = options.input_info.vertex->indirect_draw;
+		}
 	}
 	// Programs with GPU-selected calls depend on their callees' current code.
 	if (program.call_source == nullptr) {
@@ -469,6 +484,11 @@ PipelineCache::~PipelineCache() {
 			m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
 			m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
 			m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+			if (pipeline.mesh_fb_cs_pipeline) {
+				m_graphics.device.destroyPipeline(pipeline.mesh_fb_cs_pipeline, nullptr);
+				m_graphics.device.destroyPipelineLayout(pipeline.mesh_fb_cs_layout, nullptr);
+				m_graphics.device.destroyDescriptorSetLayout(pipeline.mesh_fb_cs_desc_layout, nullptr);
+			}
 		}
 	};
 	destroy(m_graphics_pipelines);
@@ -476,6 +496,7 @@ PipelineCache::~PipelineCache() {
 	for (const auto& program: m_program_cache | std::views::values) {
 		for (const auto& module: program.modules) {
 			m_graphics.device.destroyShaderModule(module.module, nullptr);
+			if (module.mesh_fallback_vs) m_graphics.device.destroyShaderModule(module.mesh_fallback_vs, nullptr);
 		}
 	}
 	m_graphics.device.destroyPipelineCache(m_driver_cache, nullptr);
@@ -708,20 +729,27 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		                         .buffer_format != Prospero::BufferFormat::k32UInt);
 	}
 	if (mesh_active) {
-		EXIT_NOT_IMPLEMENTED(!m_graphics.mesh_shader_enabled);
 		auto& mesh              = vertex_info[0].mesh;
 		mesh.output_primitive_id = object_primitive_id;
 		mesh.host_subgroup_size = m_graphics.subgroup_size;
-		const auto& limits      = m_graphics.mesh_shader_properties;
 		const auto  logical_threads =
 		    mesh.threads_num[0] * mesh.threads_num[1] * mesh.threads_num[2];
 		const auto host_threads = ((logical_threads + mesh.wave_size - 1u) / mesh.wave_size) *
 		                          std::min(mesh.host_subgroup_size, mesh.wave_size);
-		if (host_threads > limits.maxMeshWorkGroupInvocations ||
-		    host_threads > limits.maxMeshWorkGroupSize[0] ||
-		    mesh.max_vertices > limits.maxMeshOutputVertices ||
-		    mesh.max_primitives > limits.maxMeshOutputPrimitives ||
-		    mesh.lds_size_dwords * sizeof(uint32_t) > limits.maxMeshSharedMemorySize) {
+		const bool use_fallback = !m_graphics.mesh_shader_enabled;
+		const auto& limits      = m_graphics.mesh_shader_properties;
+		const auto& dev_limits  = m_graphics.GetPhysicalDeviceProperties().limits;
+		const bool unsupported  =
+		    use_fallback
+		        ? (host_threads > dev_limits.maxComputeWorkGroupInvocations ||
+		           host_threads > dev_limits.maxComputeWorkGroupSize[0] ||
+		           mesh.lds_size_dwords * sizeof(uint32_t) > dev_limits.maxComputeSharedMemorySize)
+		        : (host_threads > limits.maxMeshWorkGroupInvocations ||
+		           host_threads > limits.maxMeshWorkGroupSize[0] ||
+		           mesh.max_vertices > limits.maxMeshOutputVertices ||
+		           mesh.max_primitives > limits.maxMeshOutputPrimitives ||
+		           mesh.lds_size_dwords * sizeof(uint32_t) > limits.maxMeshSharedMemorySize);
+		if (unsupported) {
 			static std::atomic_bool warned = false;
 			if (!warned.exchange(true, std::memory_order_relaxed)) {
 				Log::WriteToConsoleAndLog(fmt::format(
@@ -733,7 +761,12 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		// A task shader launches each record's groups and passes its draw parameters in a
 		// payload beside the LDS, the allocation pair and the Layer array; without room for
 		// it, the CPU reads the records.
-		if (state.indirect_draw &&
+		if (use_fallback) {
+			static std::atomic_bool fb_warned = false;
+			if (!fb_warned.exchange(true, std::memory_order_relaxed)) {
+				std::printf("Mesh fallback: using compute->vertex software path (VK_EXT_mesh_shader unavailable).\n");
+			}
+		} else if (state.indirect_draw &&
 		    (mesh.lds_size_dwords + 2u + mesh.max_vertices +
 		     ShaderRecompiler::IR::PushData::MeshTaskPayloadDwordCount) * sizeof(uint32_t) <=
 		        limits.maxMeshPayloadAndSharedMemorySize) {
