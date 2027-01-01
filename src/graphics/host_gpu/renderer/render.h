@@ -105,6 +105,8 @@ public:
 	void BindIndexBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::IndexType type) const;
 	void BindDescriptorSet(vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
 	                       vk::DescriptorSet set) const;
+	void InvalidateBoundDescriptorSet(vk::PipelineBindPoint bind_point) const noexcept;
+	void InvalidateBoundState(vk::PipelineBindPoint bind_point) const noexcept;
 	[[nodiscard]] vk::DescriptorSet LookupCachedDescriptorSet(uint64_t hash, vk::DescriptorSetLayout layout,
 	                                                          uint64_t pool_epoch) const noexcept;
 	void StoreCachedDescriptorSet(uint64_t hash, vk::DescriptorSetLayout layout,

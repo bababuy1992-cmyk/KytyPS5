@@ -1134,6 +1134,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			vk_buffer.pushDescriptorSetKHR(pipeline_bind_point, pipeline.pipeline_layout, 0,
 			                               static_cast<uint32_t>(m_descriptor_writes.size()),
 			                               m_descriptor_writes.data());
+			buffer.InvalidateBoundDescriptorSet(pipeline_bind_point);
 		} else {
 			uint64_t hash = 0x9e3779b97f4a7c15ull;
 			auto mix = [&hash](uint64_t v) noexcept {

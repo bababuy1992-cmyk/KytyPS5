@@ -609,6 +609,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		writes[index].descriptorType  = vk::DescriptorType::eStorageBuffer;
 		writes[index].pBufferInfo     = &infos[index];
 	}
+	m_scheduler.Current().InvalidateBoundState(vk::PipelineBindPoint::eCompute);
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_layout, 0, writes);
 	const auto dispatch = [&](Mode mode, size_t groups) {
 		const Push push {table, mode};

@@ -70,6 +70,28 @@ void CommandBuffer::BindDescriptorSet(vk::PipelineBindPoint bind_point, vk::Pipe
 	Handle().bindDescriptorSets(bind_point, layout, 0, 1, &set, 0, nullptr);
 }
 
+void CommandBuffer::InvalidateBoundDescriptorSet(vk::PipelineBindPoint bind_point) const noexcept {
+	if (bind_point == vk::PipelineBindPoint::eCompute) {
+		m_bound_compute_desc_set    = nullptr;
+		m_bound_compute_desc_layout = nullptr;
+	} else {
+		m_bound_graphics_desc_set    = nullptr;
+		m_bound_graphics_desc_layout = nullptr;
+	}
+}
+
+void CommandBuffer::InvalidateBoundState(vk::PipelineBindPoint bind_point) const noexcept {
+	if (bind_point == vk::PipelineBindPoint::eCompute) {
+		m_bound_compute_pipeline    = nullptr;
+		m_bound_compute_desc_set    = nullptr;
+		m_bound_compute_desc_layout = nullptr;
+	} else {
+		m_bound_graphics_pipeline    = nullptr;
+		m_bound_graphics_desc_set    = nullptr;
+		m_bound_graphics_desc_layout = nullptr;
+	}
+}
+
 vk::DescriptorSet CommandBuffer::LookupCachedDescriptorSet(uint64_t hash,
                                                            vk::DescriptorSetLayout layout,
                                                            uint64_t pool_epoch) const noexcept {

@@ -290,6 +290,7 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		                                 : vk::DescriptorType::eStorageImage;
 		writes[i].pImageInfo = &images[i];
 	}
+	buffer.InvalidateBoundState(vk::PipelineBindPoint::eCompute);
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pssr_pipeline_layout,
 	                             0, writes.size(), writes.data());
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pssr_pipeline);
