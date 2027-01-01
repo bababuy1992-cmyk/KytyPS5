@@ -150,7 +150,7 @@ private:
 	mutable vk::DescriptorSet                  m_bound_compute_desc_set  = nullptr;
 	mutable vk::PipelineLayout                 m_bound_compute_desc_layout = nullptr;
 	mutable uint64_t                           m_desc_cache_epoch        = UINT64_MAX;
-	mutable std::array<CachedDescriptorSet, 64> m_desc_set_cache {};
+	mutable std::array<CachedDescriptorSet, 512> m_desc_set_cache {};
 	mutable vk::Buffer             m_bound_index_buffer      = nullptr;
 	mutable vk::DeviceSize         m_bound_index_offset      = 0;
 	mutable vk::IndexType          m_bound_index_type        = vk::IndexType::eUint16;
@@ -268,6 +268,7 @@ private:
 	vk::PipelineLayout                    m_pssr_pipeline_layout   = nullptr;
 	vk::Pipeline                          m_pssr_pipeline          = nullptr;
 	std::unique_ptr<Buffer>               m_mesh_fb_data_buffer;
+	uint64_t                              m_mesh_fb_cursor = 0;
 	std::vector<UpscalerContext>          m_upscaler_contexts;
 	std::array<MipStatsCounter, 256>      m_mip_stats {};
 

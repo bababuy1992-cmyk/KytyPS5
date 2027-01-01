@@ -1507,19 +1507,29 @@ void RenderExecutor::ExecuteMeshFallbackDraw(
 	const uint64_t needed_bytes = total_groups * uint64_t {mod.mesh_fb_group_dwords} * 4ull;
 	auto&          graphics     = m_context.GetGraphics();
 	auto&          sched        = m_context.GetCommandScheduler();
-	if (m_mesh_fb_data_buffer == nullptr || m_mesh_fb_data_buffer->Size() < needed_bytes) {
+	const uint64_t aligned_bytes = Common::AlignUp(needed_bytes, 256ull);
+	if (m_mesh_fb_data_buffer == nullptr || m_mesh_fb_data_buffer->Size() < aligned_bytes) {
 		if (m_mesh_fb_data_buffer != nullptr) {
 			sched.DeferOperation(
 			    [old = std::move(m_mesh_fb_data_buffer)]() mutable { old.reset(); });
 		}
-		const uint64_t alloc_size = std::max<uint64_t>(needed_bytes, 16ull * 1024ull * 1024ull);
+		const uint64_t alloc_size = std::max<uint64_t>(aligned_bytes * 4ull, 32ull * 1024ull * 1024ull);
 		m_mesh_fb_data_buffer = std::make_unique<Buffer>(
 		    graphics, sched, MemoryUsage::DeviceLocal, 0,
 		    vk::BufferUsageFlagBits::eStorageBuffer |
 		        vk::BufferUsageFlagBits::eShaderDeviceAddress,
 		    alloc_size);
+		m_mesh_fb_cursor = 0;
 	}
-	const std::array<uint64_t, 2> header {m_mesh_fb_data_buffer->BufferDeviceAddress(), 0ull};
+	bool needs_war = false;
+	if (m_mesh_fb_cursor + aligned_bytes > m_mesh_fb_data_buffer->Size()) {
+		m_mesh_fb_cursor = 0;
+		needs_war = true;
+	}
+	const uint64_t slice_offset = m_mesh_fb_cursor;
+	m_mesh_fb_cursor += aligned_bytes;
+	const std::array<uint64_t, 2> header {
+	    m_mesh_fb_data_buffer->BufferDeviceAddress() + slice_offset, 0ull};
 	auto& stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
 	const auto hdr_offset = stream.Copy(header.data(), sizeof(header), 16);
 	const vk::DescriptorBufferInfo hdr_info {stream.Handle(), hdr_offset, sizeof(header)};
@@ -1527,7 +1537,7 @@ void RenderExecutor::ExecuteMeshFallbackDraw(
 	auto vk_buffer = buffer.Handle();
 	buffer.EndRendering();
 
-	// 1. Run lowered mesh shader as compute, writing vertex/primitive records to BDA arena.
+	// 1. Run lowered mesh shader as compute, writing vertex/primitive records to BDA arena slice.
 	PipelineCache::Pipeline cs_view {};
 	cs_view.pipeline_layout       = pipeline.mesh_fb_cs_layout;
 	cs_view.pipeline              = pipeline.mesh_fb_cs_pipeline;
@@ -1542,13 +1552,15 @@ void RenderExecutor::ExecuteMeshFallbackDraw(
 		vk_buffer.pushConstants(cs_view.pipeline_layout, cs_view.push_stages, 0,
 		                        static_cast<uint32_t>(draw_data.size_bytes()), draw_data.data());
 	}
-	// WAR guard: ensure any prior fallback VS read finishes before overwriting the shared arena.
-	const vk::MemoryBarrier war_barrier {
-	    .srcAccessMask = vk::AccessFlagBits::eShaderRead,
-	    .dstAccessMask = vk::AccessFlagBits::eShaderWrite};
-	vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eVertexShader,
-	                          vk::PipelineStageFlagBits::eComputeShader, {}, 1, &war_barrier, 0,
-	                          nullptr, 0, nullptr);
+	// Emit WAR barrier only when the ring arena wraps around, letting adjacent mesh draws overlap.
+	if (needs_war) {
+		const vk::MemoryBarrier war_barrier {
+		    .srcAccessMask = vk::AccessFlagBits::eShaderRead,
+		    .dstAccessMask = vk::AccessFlagBits::eShaderWrite};
+		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eVertexShader,
+		                          vk::PipelineStageFlagBits::eComputeShader, {}, 1, &war_barrier, 0,
+		                          nullptr, 0, nullptr);
+	}
 	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, cs_view.pipeline);
 	vk_buffer.dispatch(mesh_groups, instances, 1);
 

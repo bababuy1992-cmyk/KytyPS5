@@ -110,7 +110,9 @@ void EmitPhysicalStore(EmitterState& state, uint32_t base_addr, uint64_t byte_of
 	                               ConstantU64(state, byte_offset));
 	const auto ptr_type = TypePointer(state, spv::StorageClassPhysicalStorageBuffer, val_type);
 	const auto ptr      = Unary(state, spv::OpConvertUToPtr, ptr_type, addr);
-	state.builder.AddFunction(spv::OpStore, ptr, value, spv::MemoryAccessAlignedMask, uint32_t {4});
+	const uint32_t align =
+	    ((byte_offset & 15u) == 0u && val_type == TypeF32Vector(state, 4)) ? 16u : 4u;
+	state.builder.AddFunction(spv::OpStore, ptr, value, spv::MemoryAccessAlignedMask, align);
 }
 
 void EmitMeshFallbackEntryPoint(EmitterState& state) {
@@ -682,7 +684,8 @@ std::vector<uint32_t> BuildMeshFallbackVertexShader(const IR::CompiledShaderInfo
 		if (ov.kind == IR::StageOutputKind::Position || ov.kind == IR::StageOutputKind::Parameter) {
 			const auto p = b.AllocateId(); b.AddFunction(spv::OpConvertUToPtr, p_phys_v4, p, addr);
 			const auto v = b.AllocateId();
-			b.AddFunction(spv::OpLoad, t_vec4, v, p, spv::MemoryAccessAlignedMask, uint32_t {4});
+			const uint32_t align = (ov.offset_bytes & 15u) == 0u ? 16u : 4u;
+			b.AddFunction(spv::OpLoad, t_vec4, v, p, spv::MemoryAccessAlignedMask, align);
 			b.AddFunction(spv::OpStore, ov.var_id, v);
 		} else {
 			const auto p = b.AllocateId(); b.AddFunction(spv::OpConvertUToPtr, p_phys_f32, p, addr);
