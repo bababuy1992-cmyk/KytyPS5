@@ -1504,9 +1504,13 @@ void RenderExecutor::ExecuteMeshFallbackDraw(
 	if (total_groups == 0 || mod.mesh_fb_group_dwords == 0 || mod.mesh_fb_max_prims == 0) {
 		return;
 	}
+	constexpr uint64_t MaxMeshFallbackSlice = 256ull * 1024ull * 1024ull;
 	const uint64_t indirect_bytes = Common::AlignUp(16ull + total_groups * uint64_t {mod.mesh_fb_max_prims} * 4ull, 256ull);
 	const uint64_t data_bytes     = Common::AlignUp(total_groups * uint64_t {mod.mesh_fb_group_dwords} * 4ull, 256ull);
 	const uint64_t aligned_bytes  = indirect_bytes + data_bytes;
+	if (aligned_bytes < indirect_bytes || aligned_bytes > MaxMeshFallbackSlice) {
+		return;
+	}
 	auto&          graphics       = m_context.GetGraphics();
 	auto&          sched          = m_context.GetCommandScheduler();
 	if (m_mesh_fb_data_buffer == nullptr || m_mesh_fb_data_buffer->Size() < aligned_bytes) {
@@ -1514,7 +1518,7 @@ void RenderExecutor::ExecuteMeshFallbackDraw(
 			sched.DeferOperation(
 			    [old = std::move(m_mesh_fb_data_buffer)]() mutable { old.reset(); });
 		}
-		const uint64_t alloc_size = std::max<uint64_t>(aligned_bytes * 4ull, 32ull * 1024ull * 1024ull);
+		const uint64_t alloc_size = std::min<uint64_t>(std::max<uint64_t>(aligned_bytes * 2ull, 16ull * 1024ull * 1024ull), MaxMeshFallbackSlice);
 		m_mesh_fb_data_buffer = std::make_unique<Buffer>(
 		    graphics, sched, MemoryUsage::DeviceLocal, 0,
 		    vk::BufferUsageFlagBits::eStorageBuffer |

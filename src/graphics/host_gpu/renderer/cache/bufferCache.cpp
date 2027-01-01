@@ -239,10 +239,30 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_bda_pagetable_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
                              BDA_PAGETABLE_SIZE),
       m_memory_tracker(page_manager),
-      m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, 512 * MiB),
-      m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB),
-      m_download_buffer(graphics, scheduler, MemoryUsage::Download, 64 * MiB),
-      m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
+      m_staging_buffer(graphics, scheduler, MemoryUsage::Upload,
+                       (graphics.physical_device_properties.deviceType ==
+                                vk::PhysicalDeviceType::eIntegratedGpu
+                            ? 128
+                            : 512) *
+                           MiB),
+      m_stream_buffer(graphics, scheduler, MemoryUsage::Stream,
+                      (graphics.physical_device_properties.deviceType ==
+                               vk::PhysicalDeviceType::eIntegratedGpu
+                           ? 32
+                           : 64) *
+                          MiB),
+      m_download_buffer(graphics, scheduler, MemoryUsage::Download,
+                        (graphics.physical_device_properties.deviceType ==
+                                 vk::PhysicalDeviceType::eIntegratedGpu
+                             ? 32
+                             : 64) *
+                            MiB),
+      m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal,
+                      (graphics.physical_device_properties.deviceType ==
+                               vk::PhysicalDeviceType::eIntegratedGpu
+                           ? 64
+                           : 128) *
+                          MiB),
       m_texture_cache(texture_cache) {
 	std::memset(m_gds_buffer.Mapped().data(), 0, static_cast<size_t>(m_gds_buffer.Size()));
 	m_gds_buffer.Flush(0, m_gds_buffer.Size());
