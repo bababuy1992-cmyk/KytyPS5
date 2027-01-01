@@ -75,20 +75,20 @@ native PC GPU pipelines.
 - **OS / Compiler:** Fedora 45 (`Linux 7.2.11-300.fc45.x86_64`), GCC 16.2.1, Release build
 - **Methodology:** Upstream `d3e32515` (with minimal GCC 16 build fixes only) and `e3726f20` were
   benchmarked back-to-back in a shared A/B harness (1 warmup + median of 7 runs on GPU timestamps).
-  Values for `d2a45c23` and Wave 6 are medians of 7 runs of `graphics_perf_bench`.
+  Values for `d2a45c23` and Wave 6 (`a7f6e7a5`) below were measured back-to-back under the same CPU/GPU power state (`powersave`, ~0.9–1.2 GHz).
 
 | Metric | Upstream (`d3e32515`) | Wave 1 (`e3726f20`) | Wave 4 (`d2a45c23`) | Wave 6 (latest) | vs. Upstream |
 |---|---:|---:|---:|---:|---|
 | **`Wave64_VectorMath16_x4`** (words / insts) | 7162 / 1449 | 3491 / 706 | 2173 / 435 | **1467 / 307** | **−79.5% / −78.8%** |
 | **`Wave64_BdaScalar_x16`** (words / insts / `br`) | 2108 / 490 / 19 | 2160 / 482 / 20 | 1361 / 309 / 6 | **1367 / 311 / 6** | **−35.2% / −36.5% / −68.4%** |
 | **`Wave64_CrossHalfUniform`** (words / insts) | 1694 / 342 | 980 / 205 | 1005 / 210 | **1011 / 212** | **−40.3% / −38.0%** |
-| **Compile `VectorMath16_x4`** (µs) | 335 | 2353 | 776 | **1175** | 2.0× faster than Wave 1 |
-| **Compile `BdaScalar_x16`** (µs) | 111 | 1516 | 261 | **451** | 3.4× faster than Wave 1 |
-| **Compile `CrossHalfUniform`** (µs) | 150 | 868 | 411 | **619** | 1.4× faster than Wave 1 |
-| **GPU `100× VectorMath16_x4`** (ms) | 2.688 | 2.348 | 1.798 | **1.829** | **1.47× faster (−32.0%)** |
-| **GPU `200× Independent_8buf`** (ms) | 0.468 | 0.133 | 0.188\* | **0.198\*** | **2.36× faster (−57.7%)** |
-| **GPU `200× PingPong_RAW_WAW`** (ms) | 0.523 | 0.478 | 0.320 | **0.321** | **1.63× faster (−38.6%)** |
-| **GPU `100× BdaScalar_x16`** (ms) | 1.378 | 0.496 | 0.286 | **0.262** | **5.26× faster (−81.0%)** |
+| **Compile `VectorMath16_x4`** (µs) | 335 | 2353 | 1628 | **1546** | **−5.0% vs Wave 4 (same clock)** |
+| **Compile `BdaScalar_x16`** (µs) | 111 | 1516 | 469 | **475** | ~same (+2 FTZ mode words) |
+| **Compile `CrossHalfUniform`** (µs) | 150 | 868 | 616 | **627** | ~same (+2 FTZ mode words) |
+| **GPU `100× VectorMath16_x4`** (ms) | 2.688 | 2.348 | 1.795 | **1.911** | **1.41× faster (−28.9%)** |
+| **GPU `200× Independent_8buf`** (ms) | 0.468 | 0.133 | 0.193\* | **0.185\*** | **2.53× faster (−60.5%)** |
+| **GPU `200× PingPong_RAW_WAW`** (ms) | 0.523 | 0.478 | 0.337 | **0.320** | **1.63× faster (−38.8%)** |
+| **GPU `100× BdaScalar_x16`** (ms) | 1.378 | 0.496 | 0.274 | **0.274** | **5.03× faster (−80.1%)** |
 
 > \*In `graphics_perf_bench`, `200× Independent CS (8 bufs)` records `b1=40 b2=16` barriers (vs.
 > `b1=24` and `0.133 ms` in the standalone A/B harness for `e3726f20`).
